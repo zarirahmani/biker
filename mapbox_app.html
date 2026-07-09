@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Biker</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.css" rel="stylesheet" />
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.js"></script>
+
+  <link href="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-geocoder/v5.0.0/mapbox-gl-geocoder.css" rel="stylesheet" />
+  <script src="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-geocoder/v5.0.0/mapbox-gl-geocoder.min.js"></script>
+
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, sans-serif; }
+
+    #map { position: fixed; inset: 0; }
+
+    #panel {
+      position: fixed;
+      top: 0; right: 0; bottom: 0;
+      width: 380px;
+      background: white;
+      box-shadow: -2px 0 8px rgba(0,0,0,0.15);
+      display: flex;
+      flex-direction: column;
+    }
+
+    #chat-log {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .bubble {
+      padding: 10px 14px;
+      border-radius: 14px;
+      max-width: 85%;
+      font-size: 14px;
+      line-height: 1.4;
+      white-space: pre-wrap;
+    }
+    .bubble.agent { background: #f1f3f5; align-self: flex-start; }
+    .bubble.user { background: #2f6fed; color: white; align-self: flex-end; }
+
+    #geocoder-slot .mapboxgl-ctrl-geocoder,
+    #departure-slot .mapboxgl-ctrl-geocoder {
+      width: 100%;
+      max-width: none;
+      box-shadow: none;
+      border: 1px solid #ddd;
+    }
+
+    #chips {
+      display: none;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 0 16px 12px;
+    }
+    #chips.visible { display: flex; }
+
+    .chip {
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid #ccc;
+      background: white;
+      font-size: 13px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .chip.selected { background: #2f6fed; border-color: #2f6fed; color: white; }
+
+    #find-route {
+      display: none;
+      margin: 0 16px 12px;
+      padding: 10px;
+      border: none;
+      border-radius: 8px;
+      background: #2f6fed;
+      color: white;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    #find-route.visible { display: block; }
+    #find-route:disabled { opacity: 0.5; cursor: default; }
+
+    #input-row {
+      display: flex;
+      gap: 8px;
+      padding: 12px 16px;
+      border-top: 1px solid #eee;
+    }
+    #chat-input {
+      flex: 1;
+      padding: 10px 12px;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    #send-btn {
+      padding: 10px 14px;
+      border: none;
+      border-radius: 8px;
+      background: #2f6fed;
+      color: white;
+      cursor: pointer;
+    }
+
+    .route-badge {
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      color: white;
+      display: inline-block;
+      margin: 2px 4px 2px 0;
+    }
+  </style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="panel">
+  <div id="chat-log"></div>
+  <div style="padding: 0 16px 4px; font-size: 12px; color: #666;">Departure</div>
+  <div id="departure-slot" style="padding: 0 16px 8px;"></div>
+  <div style="padding: 0 16px 4px; font-size: 12px; color: #666;">Destination</div>
+  <div id="geocoder-slot" style="padding: 0 16px 12px;"></div>
+  <div id="chips"></div>
+  <button id="find-route">Find my route</button>
+  <div id="input-row">
+    <input id="chat-input" type="text" placeholder="Type a message..." />
+    <button id="send-btn">Send</button>
+  </div>
+</div>
+
+<script type="module">
+  // --- Config -----------------------------------------------------------
+  const API_BASE = "http://127.0.0.1:8000";
+  const DEFAULT_START = [51.5074, -0.1278]; // London fallback if geolocation is unavailable/denied
+
+  const { mapbox_token: MAPBOX_TOKEN } = await fetch(`${API_BASE}/config`).then(r => r.json());
+  mapboxgl.accessToken = MAPBOX_TOKEN;
+
+  // A route "type" label isn't returned by the backend yet -- there's no
+  // quiet/scenic/hilly specialist computing alternatives, so today this is
+  // effectively always "Route 1". The palette + labeling here is built to
+  // support several simultaneous typed routes once those specialists exist.
+  const ROUTE_COLORS = ["#2f6fed", "#2fbf71", "#e0663a"];
+
+  const sessionId = crypto.randomUUID();
+  const state = {
+    start: null,        // [lat, lon], from geolocation
+    destination: null,  // { lat, lon, name }
+    preferences: new Set(),
+    routeLayerIds: [],
+  };
+
+  // --- Map ----------------------------------------------------------------
+  const map = new mapboxgl.Map({
+    container: "map",
+    style: "mapbox://styles/mapbox/streets-v12",
+    center: [DEFAULT_START[1], DEFAULT_START[0]],
+    zoom: 12,
+  });
+
+  // --- Departure: defaults to the user's location, editable like destination ---
+  let startMarker = null;
+
+  function setStart(lat, lon, label) {
+    state.start = [lat, lon];
+    if (startMarker) {
+      startMarker.setLngLat([lon, lat]);
+    } else {
+      startMarker = new mapboxgl.Marker({ color: "#2fbf71" }).setLngLat([lon, lat]).addTo(map);
+    }
+    if (label) departureGeocoder.setInput(label);
+  }
+
+  async function reverseGeocode(lon, lat) {
+    const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${lon},${lat}.json?access_token=${MAPBOX_TOKEN}`;
+    const data = await (await fetch(url)).json();
+    return data.features?.[0]?.place_name || `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+  }
+
+  const departureGeocoder = new MapboxGeocoder({
+    accessToken: mapboxgl.accessToken,
+    mapboxgl: mapboxgl,
+    marker: false,
+    placeholder: "Search for a departure point...",
+  });
+  document.getElementById("departure-slot").appendChild(departureGeocoder.onAdd(map));
+
+  departureGeocoder.on("result", (e) => {
+    const [lon, lat] = e.result.center;
+    setStart(lat, lon); // input already shows the selected label; no need to overwrite it
+  });
+
+  navigator.geolocation?.getCurrentPosition(
+    (pos) => {
+      const { latitude: lat, longitude: lon } = pos.coords;
+      setStart(lat, lon);
+      reverseGeocode(lon, lat).then((label) => departureGeocoder.setInput(label));
+    },
+    () => {
+      setStart(DEFAULT_START[0], DEFAULT_START[1], "London (default -- search to change)");
+    },
+    { timeout: 5000 }
+  );
+  // In case geolocation never resolves (e.g. no permission prompt shown at all)
+  setTimeout(() => {
+    if (!state.start) setStart(DEFAULT_START[0], DEFAULT_START[1], "London (default -- search to change)");
+  }, 5000);
+
+  // --- Chat log -------------------------------------------------------------
+  const chatLog = document.getElementById("chat-log");
+
+  function addBubble(text, who) {
+    const el = document.createElement("div");
+    el.className = `bubble ${who}`;
+    el.textContent = text;
+    chatLog.appendChild(el);
+    chatLog.scrollTop = chatLog.scrollHeight;
+    return el;
+  }
+
+  // --- Step 1-3: destination search via Mapbox's own geocoder --------------
+  // Disambiguation (multiple "Camden ..." matches) and map zoom-to-selection
+  // are both handled by this control natively -- no backend geocoding needed.
+  addBubble("Where would you like to cycle?", "agent");
+
+  const geocoder = new MapboxGeocoder({
+    accessToken: mapboxgl.accessToken,
+    mapboxgl: mapboxgl,
+    marker: false,
+    placeholder: "Search for a destination...",
+  });
+  document.getElementById("geocoder-slot").appendChild(geocoder.onAdd(map));
+
+  geocoder.on("result", (e) => {
+    const [lon, lat] = e.result.center;
+    state.destination = { lat, lon, name: e.result.place_name };
+
+    new mapboxgl.Marker({ color: "#e0663a" }).setLngLat([lon, lat]).addTo(map);
+    map.flyTo({ center: [lon, lat], zoom: 14 });
+
+    addBubble(e.result.place_name, "user");
+    addBubble("What kind of route are you looking for? Pick one or more.", "agent");
+    showChips();
+  });
+
+  // --- Step 4-5: preference chips -------------------------------------------
+  const PREFERENCES = [
+    "Quiet", "Fast", "Scenic", "Flat",
+    "Through parks or woods", "Hilly", "Avoid traffic", "No rush",
+  ];
+
+  function showChips() {
+    const chipsEl = document.getElementById("chips");
+    chipsEl.innerHTML = "";
+    for (const label of PREFERENCES) {
+      const chip = document.createElement("div");
+      chip.className = "chip";
+      chip.textContent = label;
+      chip.onclick = () => {
+        chip.classList.toggle("selected");
+        state.preferences.has(label) ? state.preferences.delete(label) : state.preferences.add(label);
+      };
+      chipsEl.appendChild(chip);
+    }
+    chipsEl.classList.add("visible");
+    document.getElementById("find-route").classList.add("visible");
+  }
+
+  // --- Step 6: send the composed request to /chat ---------------------------
+  document.getElementById("find-route").onclick = () => {
+    if (!state.destination) return;
+    if (!state.start) { addBubble("Still figuring out your departure point -- try again in a moment.", "agent"); return; }
+    const prefs = [...state.preferences].join(", ") || "no particular preference";
+    const message =
+      `Plan a bike route from my departure point [${state.start[0]}, ${state.start[1]}] ` +
+      `to ${state.destination.name} [${state.destination.lat}, ${state.destination.lon}]. ` +
+      `Route preference: ${prefs}.`;
+    sendMessage(message, { silent: false });
+  };
+
+  // --- Step 9: free-form follow-ups ("avoid hills", etc.) -------------------
+  document.getElementById("send-btn").onclick = () => submitTypedMessage();
+  document.getElementById("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitTypedMessage();
+  });
+
+  function submitTypedMessage() {
+    const input = document.getElementById("chat-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    sendMessage(text);
+  }
+
+  // --- Core: call /chat, render reply + draw any routes returned -----------
+  async function sendMessage(message, { silent } = {}) {
+    if (!silent) addBubble(message, "user");
+    const findBtn = document.getElementById("find-route");
+    findBtn.disabled = true;
+
+    try {
+      const res = await fetch(`${API_BASE}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, message }),
+      });
+      const data = await res.json();
+      addBubble(data.reply, "agent");
+      if (data.routes?.length) drawRoutes(data.routes);
+    } catch (err) {
+      addBubble(`Something went wrong talking to the backend: ${err}`, "agent");
+    } finally {
+      findBtn.disabled = false;
+    }
+  }
+
+  function drawRoutes(routes) {
+    // Replace whatever was drawn before -- a follow-up like "avoid hills"
+    // means these routes supersede the previous ones, not add to them.
+    for (const id of state.routeLayerIds) {
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    state.routeLayerIds = [];
+
+    const bounds = new mapboxgl.LngLatBounds();
+    routes.forEach((route, i) => {
+      const id = `route-${i}`;
+      const color = ROUTE_COLORS[i % ROUTE_COLORS.length];
+      const coords = route.route.map(([lat, lon]) => [lon, lat]);
+      coords.forEach((c) => bounds.extend(c));
+
+      map.addSource(id, {
+        type: "geojson",
+        data: { type: "Feature", geometry: { type: "LineString", coordinates: coords }, properties: {} },
+      });
+      map.addLayer({
+        id,
+        type: "line",
+        source: id,
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: { "line-color": color, "line-width": 5 },
+      });
+      state.routeLayerIds.push(id);
+
+      const badge = document.createElement("span");
+      badge.className = "route-badge";
+      badge.style.background = color;
+      badge.textContent = `Route ${i + 1}: ${route.distance_km} km, ${route.time_min} min`;
+      chatLog.appendChild(badge);
+    });
+    map.fitBounds(bounds, { padding: 60 });
+    chatLog.scrollTop = chatLog.scrollHeight;
+  }
+</script>
+
+</body>
+</html>

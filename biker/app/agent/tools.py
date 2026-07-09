@@ -1,0 +1,76 @@
+from langchain_core.tools import tool
+
+from clients import graphhopper, tfl, weather
+from db import RouteHistory, get_session
+
+
+def build_tools(user_id: str) -> list:
+    """Build the agent's tools, bound to the requesting user.
+
+    Binding user_id via closure (rather than trusting the model to pass it
+    as an argument) keeps history reads/writes scoped to the right user.
+    """
+
+    @tool
+    def plan_route(start: list, end: list, preference: str = "fastest") -> dict:
+        """Plan a cycling route between two [lat, lon] points.
+
+        preference: one of "fastest", "shortest".
+        """
+        return graphhopper.plan_route(start, end, preference)
+
+    @tool
+    def get_disruptions(modes: list[str] | None = None) -> dict:
+        """Check current TfL disruptions for the given transport modes
+        (default: tube, overground, dlr, bus). Useful context if a route
+        passes near affected stations."""
+        return tfl.get_line_status(modes)
+
+    @tool
+    def get_weather(lat: float, lon: float) -> dict:
+        """Get current weather (temperature, precipitation, wind) at a point."""
+        return weather.get_current_weather(lat, lon)
+
+    @tool
+    def get_user_history(limit: int = 5) -> list[dict]:
+        """Get this user's most recent planned routes, most recent first."""
+        with get_session() as session:
+            rows = (
+                session.query(RouteHistory)
+                .filter(RouteHistory.user_id == user_id)
+                .order_by(RouteHistory.created_at.desc())
+                .limit(limit)
+                .all()
+            )
+            return [
+                {
+                    "start": r.start,
+                    "end": r.end,
+                    "preference": r.preference,
+                    "distance_km": r.distance_km,
+                    "time_min": r.time_min,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in rows
+            ]
+
+    @tool
+    def save_route(
+        start: list, end: list, distance_km: float, time_min: float, preference: str = "fastest"
+    ) -> str:
+        """Save a route the user accepted, for future personalization."""
+        with get_session() as session:
+            session.add(
+                RouteHistory(
+                    user_id=user_id,
+                    start=start,
+                    end=end,
+                    preference=preference,
+                    distance_km=distance_km,
+                    time_min=time_min,
+                )
+            )
+            session.commit()
+        return "saved"
+
+    return [plan_route, get_disruptions, get_weather, get_user_history, save_route]
