@@ -314,7 +314,12 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, message }),
       });
-      const data = await res.json();
+      const text = await res.text();
+      if (!res.ok) {
+        addBubble(`Backend error ${res.status}: ${text}`, "agent");
+        return;
+      }
+      const data = JSON.parse(text);
       addBubble(data.reply, "agent");
       if (data.routes?.length) drawRoutes(data.routes);
     } catch (err) {
