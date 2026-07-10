@@ -88,8 +88,8 @@ import os
 from functools import lru_cache
 
 from langchain.chat_models import init_chat_model
+from langchain.agents import create_agent
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.prebuilt import create_react_agent
 
 from agent.prompts import SYSTEM_PROMPT
 from agent.tools import build_tools
@@ -100,7 +100,7 @@ from agent.tools import build_tools
 # needs to know which provider is in use. Requires the matching API key
 # (ANTHROPIC_API_KEY / OPENAI_API_KEY / ...) and its langchain-<provider>
 # package to be installed.
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "anthropic:claude-opus-4-8")
+DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:qwen/qwen3-vl-32b-instruct")
 
 # In-memory checkpointer: conversation history survives for the life of this
 # process, keyed by thread_id (we use the session_id from the request).
@@ -121,9 +121,9 @@ def build_agent(user_id: str, model: str | None = None):
     Defaults to DEFAULT_MODEL.
     """
     tools = build_tools(user_id)
-    return create_react_agent(
+    return create_agent(
         _get_model(model or DEFAULT_MODEL),
         tools,
-        prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT,
         checkpointer=_checkpointer,
     )
