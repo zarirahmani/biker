@@ -20,11 +20,11 @@ def build_tools(user_id: str) -> list:
         return graphhopper.plan_route(start, end, preference)
 
     @tool
-    def get_disruptions(modes: list[str] | None = None) -> dict:
-        """Check current TfL disruptions for the given transport modes
-        (default: tube, overground, dlr, bus). Useful context if a route
-        passes near affected stations."""
-        return tfl.get_line_status(modes)
+    def get_road_disruptions(categories: list[str] | None = None) -> list:
+        """Check active road closures, incidents, planned works, and events on
+        TfL-managed roads in London. Call this whenever planning a cycling route
+        to warn the user of roads that may be closed or affected."""
+        return tfl.get_road_disruptions(categories)
 
     @tool
     def get_weather(lat: float, lon: float) -> dict:
@@ -73,4 +73,4 @@ def build_tools(user_id: str) -> list:
             session.commit()
         return "saved"
 
-    return [plan_route, get_disruptions, get_weather, get_user_history, save_route]
+    return [plan_route, get_road_disruptions, get_weather, get_user_history, save_route]

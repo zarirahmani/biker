@@ -20,7 +20,6 @@ load_dotenv()
 MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
 
 from agent.graph import build_agent
-from clients import graphhopper
 from db import init_db
 
 app = FastAPI()
@@ -53,17 +52,6 @@ def serve_frontend():
 def get_config():
     return {"mapbox_token": MAPBOX_TOKEN}
 
-
-# This tells FastAPI what API expects.
-class RouteRequest(BaseModel):
-    start: list
-    end: list
-    preference: str = "fastest"
-
-
-@app.post("/route")
-def get_route(req: RouteRequest):
-    return graphhopper.plan_route(req.start, req.end, req.preference)
 
 
 class ChatRequest(BaseModel):
