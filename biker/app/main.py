@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -15,7 +15,8 @@ from dotenv import load_dotenv
 
 from fastapi.middleware.cors import CORSMiddleware
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(ENV_PATH)
 
 MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
 
@@ -70,10 +71,15 @@ async def chat(req: ChatRequest):
     prior_state = agent.get_state(config).values
     prior_count = len(prior_state.get("messages", [])) if prior_state else 0
 
-    result = await agent.ainvoke(
-        {"messages": [("user", req.message)]},
-        config,
-    )
+    try:
+        result = await agent.ainvoke(
+            {"messages": [("user", req.message)]},
+            config,
+        )
+    except ImportError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # Surface any routes planned during this turn's tool calls -- the reply
     # text alone doesn't carry the route geometry the frontend needs to draw.

@@ -1,9 +1,10 @@
 import os
+from pathlib import Path
 import requests
 from typing import Any, Dict, List
 
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 
 TFL_BASE = "https://api.tfl.gov.uk"
