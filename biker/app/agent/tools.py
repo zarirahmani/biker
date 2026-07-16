@@ -1,6 +1,6 @@
 from langchain_core.tools import tool
 
-from clients import graphhopper, tfl, weather
+from clients import graphhopper, postgis, tfl, weather
 from db import RouteHistory, get_session
 
 
@@ -12,12 +12,15 @@ def build_tools(user_id: str) -> list:
     """
 
     @tool
-    def plan_route(start: list, end: list, preference: str = "fastest") -> dict:
-        """Plan a cycling route between two [lat, lon] points.
+    def plan_route(
+        start: list, end: list, preference: str = "fastest", alternatives: bool = False
+    ) -> list[dict]:
+        """Plan cycling route(s) between two [lat, lon] points.
 
         preference: one of "fastest", "shortest".
+        alternatives: if True, return multiple distinct route options instead of one.
         """
-        return graphhopper.plan_route(start, end, preference)
+        return graphhopper.plan_route(start, end, preference, alternatives)
 
     @tool
     def get_road_disruptions(categories: list[str] | None = None) -> list:
@@ -30,6 +33,15 @@ def build_tools(user_id: str) -> list:
     def get_weather(lat: float, lon: float) -> dict:
         """Get current weather (temperature, precipitation, wind) at a point."""
         return weather.get_current_weather(lat, lon)
+
+    @tool
+    def find_nearby_canals(lat: float, lon: float, radius_m: float = 100) -> list[dict]:
+        """Find canals/rivers within radius_m metres of a point.
+
+        Use this to check whether a point (e.g. along a candidate route) runs
+        near a canal, for users who want a scenic or canal-side route.
+        """
+        return postgis.find_nearby_canals(lat, lon, radius_m)
 
     @tool
     def get_user_history(limit: int = 5) -> list[dict]:
@@ -73,4 +85,11 @@ def build_tools(user_id: str) -> list:
             session.commit()
         return "saved"
 
-    return [plan_route, get_road_disruptions, get_weather, get_user_history, save_route]
+    return [
+        plan_route,
+        get_road_disruptions,
+        get_weather,
+        find_nearby_canals,
+        get_user_history,
+        save_route,
+    ]

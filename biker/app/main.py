@@ -78,9 +78,10 @@ async def chat(req: ChatRequest):
     # Surface any routes planned during this turn's tool calls -- the reply
     # text alone doesn't carry the route geometry the frontend needs to draw.
     routes = [
-        json.loads(m.content)
+        route
         for m in result["messages"][prior_count:]
         if getattr(m, "name", None) == "plan_route"
+        for route in json.loads(m.content)
     ]
 
     return {"reply": result["messages"][-1].content, "routes": routes}
