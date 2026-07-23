@@ -9,13 +9,14 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from dotenv import load_dotenv
 
 from fastapi.middleware.cors import CORSMiddleware
 
-ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(ENV_PATH)
 
 MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
@@ -41,12 +42,25 @@ def on_startup():
 # Serve the frontend from the same origin as the API (127.0.0.1:8000) instead
 # of opening it as a file:// page -- browsers (Safari in particular) block
 # fetch() from file:// to localhost regardless of CORS headers.
-FRONTEND_PATH = Path(__file__).resolve().parents[2] / "mapbox_app.html"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FRONTEND_PATH = REPO_ROOT / "mapbox_app.html"
+
+app.mount("/icons", StaticFiles(directory=REPO_ROOT / "icons"), name="icons")
 
 
 @app.get("/")
 def serve_frontend():
     return FileResponse(FRONTEND_PATH)
+
+
+@app.get("/manifest.json")
+def serve_manifest():
+    return FileResponse(REPO_ROOT / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def serve_service_worker():
+    return FileResponse(REPO_ROOT / "sw.js", media_type="application/javascript")
 
 
 @app.get("/config")
@@ -86,7 +100,7 @@ async def chat(req: ChatRequest):
     routes = [
         json.loads(m.content)
         for m in result["messages"][prior_count:]
-        if getattr(m, "name", None) == "plan_route"
+        if getattr(m, "name", None) in ("plan_route", "plan_scored_route")
     ]
 
     return {"reply": result["messages"][-1].content, "routes": routes}

@@ -1,6 +1,6 @@
 from langchain_core.tools import tool
 
-from clients import graphhopper, tfl, weather
+from clients import graphhopper, postgis, tfl, weather
 from db import RouteHistory, get_session
 
 
@@ -30,6 +30,28 @@ def build_tools(user_id: str) -> list:
     def get_weather(lat: float, lon: float) -> dict:
         """Get current weather (temperature, precipitation, wind) at a point."""
         return weather.get_current_weather(lat, lon)
+
+    @tool
+    def plan_scored_route(
+        start: list,
+        end: list,
+        quietness_weight: float = 0.0,
+        canal_weight: float = 0.0,
+        park_weight: float = 0.0,
+    ) -> dict:
+        """Plan a personalised cycling route over the self-hosted Greater
+        London routing graph (PostGIS/pgRouting), scored by rider preference.
+
+        Only covers Greater London -- use `plan_route` outside that area.
+        Set weights (0 = don't care, 5 = strongly prefer) based on what the
+        rider actually asked for:
+        - quietness_weight: prefer residential/traffic-free roads over busy ones.
+        - canal_weight: prefer riding beside a canal or river.
+        - park_weight: prefer routes that pass through a park.
+        Returns distance_km, time_min, route ([lat, lon] points), and what
+        percentage of the route is quiet / beside a canal / through a park.
+        """
+        return postgis.plan_scored_route(start, end, quietness_weight, canal_weight, park_weight)
 
     @tool
     def get_user_history(limit: int = 5) -> list[dict]:
@@ -73,4 +95,11 @@ def build_tools(user_id: str) -> list:
             session.commit()
         return "saved"
 
-    return [plan_route, get_road_disruptions, get_weather, get_user_history, save_route]
+    return [
+        plan_route,
+        plan_scored_route,
+        get_road_disruptions,
+        get_weather,
+        get_user_history,
+        save_route,
+    ]
