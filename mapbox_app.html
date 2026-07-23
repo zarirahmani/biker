@@ -5,6 +5,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
 
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#2b6cb0" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Biker" />
+
   <link href="https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.css" rel="stylesheet" />
   <script src="https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.js"></script>
 
@@ -281,7 +288,7 @@
   // --- Step 4-5: preference chips -------------------------------------------
   const PREFERENCES = [
     "Quiet", "Fast", "Scenic", "Flat",
-    "Through parks or woods", "Hilly", "Avoid traffic", "No rush",
+    "Through parks or woods", "Beside the canal or river", "Hilly", "Avoid traffic", "No rush",
   ];
 
   function showChips() {
@@ -391,6 +398,10 @@
     });
     map.fitBounds(bounds, { padding: 60 });
     chatLog.scrollTop = chatLog.scrollHeight;
+  }
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js"));
   }
 </script>
 
