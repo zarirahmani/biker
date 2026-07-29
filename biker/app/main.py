@@ -1,10 +1,7 @@
 
-
-
-
-
 import json
 import os
+import sys
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -15,6 +12,11 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 
 from fastapi.middleware.cors import CORSMiddleware
+
+# Lets `from agent... / from db...` resolve as top-level packages regardless
+# of the process's cwd -- needed since uvicorn (per the README) is run as
+# `uvicorn biker.app.main:app` from the repo root, not from inside biker/app.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(ENV_PATH)

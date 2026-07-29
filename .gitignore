@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 biker/app/data/
 biker/db/backups/
+/build/
