@@ -61,7 +61,14 @@ def serve_manifest():
 
 @app.get("/sw.js")
 def serve_service_worker():
-    return FileResponse(REPO_ROOT / "sw.js", media_type="application/javascript")
+    # Explicit no-cache: Cloudflare (and browsers) otherwise apply a default
+    # cache lifetime to .js files, which defeats bumping CACHE_NAME on deploy
+    # -- clients could keep running a stale service worker for hours.
+    return FileResponse(
+        REPO_ROOT / "sw.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 @app.get("/config")
