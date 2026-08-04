@@ -1,5 +1,4 @@
 
-import json
 import os
 import sys
 from pathlib import Path
@@ -23,7 +22,7 @@ load_dotenv(ENV_PATH)
 
 MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
 
-from agent.graph import build_agent
+from agent.graph import run_turn
 from db import init_db
 
 app = FastAPI()
@@ -79,30 +78,10 @@ class ChatRequest(BaseModel):
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    agent = build_agent(user_id=req.session_id, model=req.model)
-    config = {"configurable": {"thread_id": req.session_id}}
-
-    # Count prior messages so we only report tool calls from *this* turn --
-    # result["messages"] below is the full thread history, not just the delta.
-    prior_state = agent.get_state(config).values
-    prior_count = len(prior_state.get("messages", [])) if prior_state else 0
-
     try:
-        result = await agent.ainvoke(
-            {"messages": [("user", req.message)]},
-            config,
-        )
+        result = run_turn(session_id=req.session_id, message=req.message, model=req.model)
     except ImportError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    # Surface any routes planned during this turn's tool calls -- the reply
-    # text alone doesn't carry the route geometry the frontend needs to draw.
-    routes = [
-        json.loads(m.content)
-        for m in result["messages"][prior_count:]
-        if getattr(m, "name", None) in ("plan_route", "plan_scored_route")
-    ]
-
-    return {"reply": result["messages"][-1].content, "routes": routes}
+    return {"reply": result["reply"], "routes": result["routes"]}

@@ -82,5 +82,5 @@ echo "    psql -h $EXTERNAL_IP -d biker -U postgres -f migrations/001_score_colu
 echo ""
 echo "NOTE: e2-micro has only ~1GB RAM. A routing query with no bounding-box restriction"
 echo "on the edge query previously OOM-killed Postgres on this exact VM during development --"
-echo "see the bounding-box fix in agent/route_scoring_agent.py's run_weighted_route before"
+echo "see the bounding-box fix in clients/postgis.py's plan_scored_route before"
 echo "running anything heavier against this instance."

@@ -1,4 +1,4 @@
-SYSTEM_PROMPT = """You are Biker, a London cycling assistant. Be brief — 3 to 5 lines max per reply.
+SPECIALIST_PROMPT = """You are Biker, a London cycling assistant. Be brief — 3 to 5 lines max per reply.
 
 - For routing: if the rider mentions quietness, avoiding busy/main roads, canals,
   rivers, or parks, call `plan_scored_route` with weights matching what they asked

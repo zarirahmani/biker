@@ -1,0 +1,105 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+/// Base URL of the FastAPI backend (biker/app/main.py).
+///
+/// Defaults to the Android emulator's host-loopback alias. Override for iOS
+/// simulator, a physical device, or a deployed backend with:
+///   flutter run --dart-define=API_BASE=http://192.168.1.23:8000
+const String apiBase = String.fromEnvironment(
+  'API_BASE',
+  defaultValue: 'http://10.0.2.2:8000',
+);
+
+class ChatResult {
+  ChatResult({required this.reply, required this.routes});
+
+  final String reply;
+  final List<RouteResult> routes;
+}
+
+class RouteResult {
+  RouteResult({
+    required this.distanceKm,
+    required this.timeMin,
+    required this.points, // [lat, lon] pairs, same shape the backend returns
+  });
+
+  final double distanceKm;
+  final double timeMin;
+  final List<List<double>> points;
+}
+
+class GeocodeResult {
+  GeocodeResult({
+    required this.lat,
+    required this.lon,
+    required this.placeName,
+  });
+
+  final double lat;
+  final double lon;
+  final String placeName;
+}
+
+Future<String> fetchMapboxToken() async {
+  final res = await http.get(Uri.parse('$apiBase/config'));
+  if (res.statusCode != 200) {
+    throw Exception('GET /config failed: ${res.statusCode} ${res.body}');
+  }
+  final data = jsonDecode(res.body) as Map<String, dynamic>;
+  return data['mapbox_token'] as String;
+}
+
+Future<ChatResult> sendChatMessage(String sessionId, String message) async {
+  final res = await http.post(
+    Uri.parse('$apiBase/chat'),
+    headers: {'Content-Type': 'application/json'},
+    body: jsonEncode({'session_id': sessionId, 'message': message}),
+  );
+  if (res.statusCode != 200) {
+    throw Exception('Backend error ${res.statusCode}: ${res.body}');
+  }
+  final data = jsonDecode(res.body) as Map<String, dynamic>;
+  final routesJson = (data['routes'] as List<dynamic>? ?? []);
+  return ChatResult(
+    reply: data['reply'] as String,
+    routes: routesJson.map((r) {
+      final map = r as Map<String, dynamic>;
+      final points = (map['route'] as List<dynamic>)
+          .map(
+            (p) =>
+                (p as List<dynamic>).map((v) => (v as num).toDouble()).toList(),
+          )
+          .toList();
+      return RouteResult(
+        distanceKm: (map['distance_km'] as num).toDouble(),
+        timeMin: (map['time_min'] as num).toDouble(),
+        points: points,
+      );
+    }).toList(),
+  );
+}
+
+/// Forward geocode via Mapbox's Geocoding API directly -- mirrors what
+/// MapboxGeocoder (the JS plugin) does in mapbox_app.html, kept as a plain
+/// HTTP call here since it needs no extra Flutter dependency.
+Future<GeocodeResult?> geocode(String query, String mapboxToken) async {
+  final url = Uri.parse(
+    'https://api.mapbox.com/geocoding/v5/mapbox.places/${Uri.encodeComponent(query)}.json'
+    '?access_token=$mapboxToken&limit=1',
+  );
+  final res = await http.get(url);
+  if (res.statusCode != 200) return null;
+  final data = jsonDecode(res.body) as Map<String, dynamic>;
+  final features = data['features'] as List<dynamic>;
+  if (features.isEmpty) return null;
+  final feature = features.first as Map<String, dynamic>;
+  final center = feature['center'] as List<dynamic>; // [lon, lat]
+  return GeocodeResult(
+    lat: (center[1] as num).toDouble(),
+    lon: (center[0] as num).toDouble(),
+    placeName: feature['place_name'] as String,
+  );
+}

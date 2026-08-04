@@ -1,6 +1,6 @@
 // Caches only the static app shell -- /chat, /config, and anything else
 // dynamic always goes straight to the network, never served stale.
-const CACHE_NAME = "biker-shell-v1";
+const CACHE_NAME = "biker-shell-v3";
 const SHELL_ASSETS = ["/", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {

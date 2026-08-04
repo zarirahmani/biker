@@ -1,129 +1,124 @@
 """
-The multi-agent graph 
-
-User's demand is decomposed into sub-tasks and each sub-task is assigned to a specialist agent. 
-The agents communicate with each other and responses are aggregated and synthesized into a final response.
-
-Topology: 
-Supervisor
-The supervisor reads the user's destination and decomposes the request into sub-tasks, 
-which are then assigned to child nodes (specialist agents). Each specialist agent processes
-its assigned sub-task and may further decompose it if necessary, creating additional child nodes. 
-Once all sub-tasks are completed, the responses are sent back up the graph to the root node, 
-which synthesizes them into a final response for the user.
-`synthesize` emits a STRUCTURED, validated response (schemas.py).
-
-Specilist Agents
-
-1. Route Planner Specialist
-    Simply calls 
-        - GraphHopper     
-        - pgrouting 
+Biker's routing agent -- a LangGraph StateGraph with a supervisor and one
+specialist
 
 
-2. User History Specialist (if user has a profile)
-    reads user's average speed, feedback and favorite route types
-    (ex. User almost always prefers quiet routes, increase quietness weight)
+Topology:
+    supervisor --(route)--> route_planner specialist --> supervisor --> synthesize
 
+The supervisor's routing "decision" is based on one specialist -- it's plain Python,
+not an LLM call. `synthesize` is likewise a passthrough: with a single specialist,
+its findings already ARE the answer, so there's no second LLM call combining multiple 
+specialists' output the way a multi-specialist system would need.
 
-3. Quiet Route Specialist
-    - Residential roads (OpenStreetMap)
-    - Cycleways (OpenStreetMap)
-    - Parks and woods(OpenStreetMap): Percentage of route inside parks or woods
-        Other features:
-            Tree exposure
-            Rivers and canals
-            Gardens
-            Greenways and traffic-free paths
-            Scenic viewpoints
+Conversation memory lives on the route_planner specialist's own
+checkpointer (see specialist.py), keyed by session_id. This outer graph
+runs fresh state every turn -- gathered/next/hops are per-turn bookkeeping,
+not something that should bleed across turns.
 
-    - Traffic Proxies
-        estimates traffic using proxies:
-            - Road Classification
-            - Speed Limit (OpenStreetMap): Higher speed roads usually indicate busier traffic.
-            - Number of lanes (OpenStreetMap)
-            - Bus Routes (OpenStreetMap)
-            - Traffic Lights (OpenStreetMap): Many traffic lights often indicate larger junctions and busier roads.
-            - Commercial land use (OpenStreetMap): Roads through shopping streets tend to be busier.
-    - Junction Density (OpenStreetMap): Roads with many junctions often have more traffic.
-        When you import OSM, you import nodes and edges, every intersection is a node. Suppose a route is 5 km and contains 40 intersections, 40 / 5 = 8 intersections per km. This becomes a feature.
-
-4. Context Specialist
-    weather
-    TfL disruptions
-    Time of day
-    surface type (OSM)
-    smoothness (OSM)
-
-5. Hill Specialist that computes elevation gain, maximum gradient, average slope, calories.
-    DEM
-    PostGIS
-
-    
-6. Safety Specialist (optional)
-
-7. ML Specialist (Random Forest)
-    Predicts cycling time, expected average speed and expected effort
-
-Every specialist will return a structured response and a score:
-
-{
-  "quietness_score": 88,
-  "evidence": {
-    "protected_cycleway_ratio": 0.72,
-    "residential_road_ratio": 0.81,
-    "junctions_per_km": 3.1,
-    "inside_park": 18,
-    "traffic_proxy": "low"
-    }
-}    
-
+Public API:
+    build_graph()   -> a compiled LangGraph runnable (no checkpointer needed --
+                        the specialist owns conversation memory)
+    run_turn(...)   -> {"reply": str, "routes": list[dict]}   (the entrypoint main.py calls)
 """
 
+from typing import Annotated, TypedDict
+
+from langgraph.graph import END, StateGraph
+
+from agent.specialist import SPECIALISTS
+
+# Safety cap so a bug can't loop forever. One more hop than there are
+# specialists, same margin as a multi-specialist system would use.
+MAX_SPECIALIST_HOPS = len(SPECIALISTS) + 1
 
 
+def _merge(left: dict, right: dict) -> dict:
+    return {**left, **right}
 
 
-import os
-from functools import lru_cache
-
-from langchain.chat_models import init_chat_model
-from langchain.agents import create_agent
-from langgraph.checkpoint.memory import MemorySaver
-
-from agent.prompts import SYSTEM_PROMPT
-from agent.tools import build_tools
-
-# Models are addressed as "<provider>:<model>" (e.g. "anthropic:claude-opus-4-8",
-# "openai:gpt-4o-mini"). init_chat_model dispatches to the right provider
-# package and returns a plain BaseChatModel, so the rest of the agent never
-# needs to know which provider is in use. Requires the matching API key
-# (ANTHROPIC_API_KEY / OPENAI_API_KEY / ...) and its langchain-<provider>
-# package to be installed.
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:qwen/qwen3-vl-32b-instruct")
-
-# In-memory checkpointer: conversation history survives for the life of this
-# process, keyed by thread_id (we use the session_id from the request).
-# Swap for langgraph.checkpoint.postgres.PostgresSaver once you have Postgres
-# running, so history survives restarts.
-_checkpointer = MemorySaver()
+class BikerState(TypedDict):
+    message: str  # the rider's message this turn
+    user_id: str  # session_id -- scopes tool access + specialist conversation memory
+    model: str | None  # optional model override
+    gathered: Annotated[dict[str, str], _merge]  # specialist name -> findings
+    routes: list[dict]  # route geometry/stats for the frontend to draw
+    trace: list[dict]  # get_weather/get_road_disruptions output this turn, for evals
+    next: str  # routing decision: a specialist name or "synthesize"
+    hops: int  # how many specialists we've run (loop guard)
+    reply: str  # the final reply
 
 
-@lru_cache(maxsize=8)
-def _get_model(model: str):
-    return init_chat_model(model)
+def supervisor(state: BikerState) -> dict:
+    """Route to the specialist, or to synthesis once it's run.
 
-
-def build_agent(user_id: str, model: str | None = None):
-    """Build a react agent whose tools are scoped to the given user.
-
-    model: a "<provider>:<model>" string, e.g. "openai:gpt-4o-mini".
-    Defaults to DEFAULT_MODEL.
+    With exactly one specialist there's nothing to choose between -- this
+    is deterministic Python, not an LLM call, unlike a multi-specialist
+    supervisor that has to pick among several real options.
     """
-    tools = build_tools(user_id)
-    return create_agent(
-        _get_model(model or DEFAULT_MODEL),
-        tools,
-        system_prompt=SYSTEM_PROMPT,
-        checkpointer=_checkpointer,
-    )
+    done = list(state["gathered"].keys())
+    remaining = [k for k in SPECIALISTS if k not in done]
+    if not remaining or state.get("hops", 0) >= MAX_SPECIALIST_HOPS:
+        return {"next": "synthesize"}
+    return {"next": remaining[0]}
+
+
+def run_specialist(state: BikerState) -> dict:
+    """Run whichever specialist the supervisor selected; record its findings."""
+    key = state["next"]
+    findings, routes, trace = SPECIALISTS[key].run(state["message"], state["user_id"], state.get("model"))
+    return {"gathered": {key: findings}, "routes": routes, "trace": trace, "hops": state.get("hops", 0) + 1}
+
+
+def synthesize(state: BikerState) -> dict:
+    """Combine gathered findings into the final reply.
+
+    With one specialist, its findings already are a complete, coherent
+    answer -- so this is a passthrough, not a second LLM call re-combining
+    output the way a multi-specialist synthesis step would need to.
+    """
+    findings = next(iter(state["gathered"].values()), "Where would you like to go?")
+    return {"reply": findings}
+
+
+def route(state: BikerState) -> str:
+    """Conditional edge: map state['next'] to a node name or synthesis."""
+    return "specialist" if state["next"] in SPECIALISTS else "synthesize"
+
+
+def build_graph():
+    """Wire nodes + edges. No checkpointer here -- the route_planner
+    specialist owns conversation memory on its own thread (session_id)."""
+    g = StateGraph(BikerState)
+    g.add_node("supervisor", supervisor)
+    g.add_node("specialist", run_specialist)
+    g.add_node("synthesize", synthesize)
+
+    g.set_entry_point("supervisor")
+    g.add_conditional_edges("supervisor", route, {"specialist": "specialist", "synthesize": "synthesize"})
+    g.add_edge("specialist", "supervisor")  # back to the supervisor (only matters once >1 specialist)
+    g.add_edge("synthesize", END)
+    return g.compile()
+
+
+def run_turn(session_id: str, message: str, model: str | None = None) -> dict:
+    """Main entrypoint: run the graph for one turn.
+
+    Returns {"reply", "routes", "trace"} -- main.py's /chat only exposes
+    reply/routes to the frontend; trace (raw weather/disruption tool
+    output) is for biker/evals/eval.py's "grounding" category.
+    """
+    graph = build_graph()
+    initial: BikerState = {
+        "message": message,
+        "user_id": session_id,
+        "model": model,
+        "gathered": {},
+        "routes": [],
+        "trace": [],
+        "next": "",
+        "hops": 0,
+        "reply": "",
+    }
+    out = graph.invoke(initial)
+    return {"reply": out["reply"], "routes": out["routes"], "trace": out["trace"]}

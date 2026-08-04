@@ -6,6 +6,8 @@ weather, transport disruption data, conversation memory, and a Mapbox UI so a
 user can ask for a ride that is not only fast, but also quieter, flatter,
 safer, or more scenic.
 
+The app is available at: [bike.biker-app.uk](https://bike.biker-app.uk)
+
 ## Project Proposal
 
 ### Problem Statement
@@ -33,14 +35,22 @@ asking a knowledgeable local cyclist than using a generic directions form.
 The app currently includes:
 
 - A FastAPI backend with a `/chat` endpoint.
-- A LangChain/LangGraph-backed agent with session-scoped conversation memory.
-- Tool calls for GraphHopper cycling routes, Open-Meteo weather, TfL road
-  disruptions, and local route history.
+- A LangGraph `StateGraph` agent: a supervisor routes each turn to the
+  `route_planner` specialist (a LangChain `create_agent` tool-calling loop
+  with its own session-scoped conversation memory), then a synthesis step
+  produces the final reply. See `biker/app/agent/graph.py` and
+  `agent/specialist.py`.
+- Tool calls for GraphHopper cycling routes, a self-hosted PostGIS/pgRouting
+  graph for preference-scored routing over Greater London, Open-Meteo
+  weather, TfL road disruptions, and local route history.
 - A SQLite-backed `route_history` table, with optional `DATABASE_URL` support
   for moving to Postgres.
-- A Mapbox frontend that lets users choose departure and destination points,
-  select route preference chips, chat with the agent, and draw returned route
-  geometry on the map.
+- A Mapbox frontend (installable as a PWA) that lets users choose departure
+  and destination points, select route preference chips, chat with the
+  agent, and draw returned route geometry on the map. Uses a Google
+  Maps-style draggable bottom sheet on narrow screens.
+- An experimental native mobile app (`mobile/`, Flutter) covering the same
+  core flow.
 
 ## Target User Flow
 
@@ -90,117 +100,70 @@ specialist boundaries remain useful as design modules.
   selection, basemap display, and route rendering.
 - **Local Route History**: stores accepted routes by session/user id, including
   start, end, preference, distance, duration, and creation time.
+- **OpenStreetMap + PostGIS/pgRouting**: a Greater London OSM extract, imported
+  into a self-hosted Postgres/PostGIS/pgRouting instance, scored per road
+  segment (`biker/db/migrations/001_score_columns.sql`) on:
+  - `quietness_score`: road classification (residential/cycleway score high,
+    primary/trunk score low).
+  - `beside_canal_score`: spatial proximity to a river/canal.
+  - `through_park_score`: whether the segment runs through a park.
+  `plan_scored_route` weights these per rider preference via `pgr_dijkstra`.
+  Only covers the imported Greater London extract; `plan_route` (GraphHopper)
+  is the fallback outside that area.
 
 ### Proposed Data Sources
 
-- **OpenStreetMap**: road class, cycleways, residential roads, parks, woods,
-  rivers, canals, greenways, land use, lanes, speed limits, junction density,
-  traffic lights, surface, and smoothness.
 - **Elevation/DEM Data**: elevation gain, average slope, maximum gradient, and
   hill difficulty.
-- **PostGIS/pgRouting**: local spatial analysis, custom route scoring, and
-  routing alternatives beyond the external routing API.
+- **Richer OSM traffic proxies**: junction density, speed limits, lane count,
+  bus routes, surface, and smoothness, feeding a more detailed safety/comfort
+  score than the three scores above.
 - **User Feedback**: accepted routes, rejected routes, preferred route types,
   reported comfort, and actual ride time where available.
 
 ## Agent Specification
 
-### Supervisor Agent
+Implemented as a LangGraph `StateGraph` (`biker/app/agent/graph.py`):
+`supervisor --(route)--> route_planner specialist --> supervisor --> synthesize`.
+With a single specialist, the supervisor's routing/synthesis steps are plain
+Python, not LLM calls — see the module docstring in `graph.py` for why. Adding
+a second specialist (e.g. one of the "Planned Specialists" below) means giving
+the supervisor a real routing decision to make and `synthesize` a real
+combination step; the graph shape already supports it.
 
-The supervisor reads the user's request, identifies missing information, chooses
-which tools or specialists are needed, and synthesizes the final response. It
-should always consider route geometry, weather, and road disruptions before
-answering a complete route-planning request.
+### Supervisor
 
-Current behavior is implemented as a tool-using chat agent. The intended
-multi-agent design is documented in `biker/app/agent/graph.py` and can evolve
-into specialist nodes that return structured scores and evidence.
+- Routes each turn to the `route_planner` specialist (the only one today).
+- Turns the specialist's findings into the final reply (currently a
+  passthrough, since there's nothing else to combine yet).
 
-Inputs:
+Inputs: the rider's message, plus session state (previous start/end/weights,
+carried on the specialist's own conversation memory).
 
-- Departure point.
-- Selected destination.
-- Selected route preferences.
-- Conversation history and previous route candidates.
-
-Outputs:
-
-- Up to three route recommendations.
-- A concise explanation of the best route and its tradeoffs.
-- Structured route metadata for the map.
+Outputs: the final reply text, plus route metadata for the map.
 
 ### Route Planner Specialist
 
-Responsibilities:
+Owns every tool the app currently has (`biker/app/agent/tools.py`):
 
-- Generate cycling routes between `[lat, lon]` points.
-- Return route geometry, distance, and estimated travel time.
-- Support preferences such as fastest, shortest, quiet, scenic, flat, or hilly.
+- `plan_route`: GraphHopper — fastest/shortest, anywhere.
+- `plan_scored_route`: self-hosted PostGIS/pgRouting graph, weighted by
+  quietness/canal/park preference — Greater London only (falls back to
+  `plan_route` outside that area or if the query fails).
+- `get_weather` / `get_road_disruptions`: Open-Meteo + TfL, called on every
+  complete routing request.
+- `get_user_history` / `save_route`: reads/writes `route_history`, scoped by
+  session id; saves only on explicit rider acceptance.
 
-Current implementation:
+### Planned Specialists
 
-- Calls GraphHopper for a bike route.
-- Returns one route with `distance_km`, `time_min`, and route coordinates.
+Not yet separate graph nodes — richer versions of scoring `plan_scored_route`
+already does in basic form (quietness/canal/park), or new capabilities
+entirely:
 
-Future implementation:
-
-- Add pgRouting alternatives.
-- Generate multiple candidate routes for different preference profiles.
-- Score each candidate before the supervisor recommends one.
-
-### Context Specialist
-
-Responsibilities:
-
-- Fetch current weather at the route location.
-- Fetch next-hour forecast conditions.
-- Warn about rain probability above 30% or wind above 30 km/h.
-- Check TfL road disruptions and mention only relevant closures or affected
-  roads.
-- Include time of day when scoring route suitability.
-- Include OSM surface type and smoothness once local OSM data is available.
-
-Current implementation:
-
-- Calls Open-Meteo for weather.
-- Calls TfL for active road disruptions.
-
-### User History Specialist
-
-Responsibilities:
-
-- Read a user's recent planned or accepted routes.
-- Personalize route choices based on recurring preferences.
-- Save a route only when the user explicitly accepts it.
-
-Current implementation:
-
-- Reads and writes route history in the local database.
-- Scopes history by `session_id`/user id.
-
-Future implementation:
-
-- Learn preference weights from accepted routes and feedback.
-- Use favorite route types, typical speed, and tolerance for hills or traffic.
-
-### Quiet Route Specialist
-
-Responsibilities:
-
-- Estimate how calm or stressful a route is.
-- Score residential road ratio, protected cycleway ratio, park/wood exposure,
-  tree exposure, rivers/canals, gardens, greenways, traffic-free paths, scenic
-  viewpoints, junction density, and traffic proxies.
-- Estimate traffic using OSM-derived proxies such as road classification, speed
-  limit, number of lanes, bus routes, traffic lights, commercial land use, and
-  junction density.
-
-Junction density is computed from imported OSM nodes and edges. For example, if
-a 5 km route contains 40 intersections, the route has 8 intersections per km.
-Higher junction density often suggests more stopping, turning, and traffic
-interaction.
-
-Potential evidence schema:
+**Quiet Route Specialist (richer)**: today's `quietness_score` is road
+classification only (residential vs. primary/trunk). A richer version would
+add junction density and traffic proxies:
 
 ```json
 {
@@ -215,71 +178,69 @@ Potential evidence schema:
 }
 ```
 
-### Hill Specialist
+Junction density: imported OSM nodes/edges give intersections per route — a
+5 km route with 40 intersections is 8/km; higher usually means more
+stopping/turning/traffic interaction.
 
-Responsibilities:
+**Hill Specialist**: elevation gain, max gradient, average slope, calories —
+needs DEM/elevation data + PostGIS route sampling, neither in place yet.
 
-- Estimate elevation gain, maximum gradient, average slope, calories, and
-  effort.
-- Flag routes that are meaningfully hillier than alternatives.
-- Support flat-route and hilly-training preferences.
+**Safety Specialist**: penalize major/high-speed/multi-lane roads and complex
+junctions; reward protected cycleways and traffic-free paths. Useful once
+richer OSM + historical incident data are available.
 
-Future data dependencies:
-
-- DEM/elevation data.
-- PostGIS route sampling.
-
-### Safety Specialist
-
-Responsibilities:
-
-- Detect route segments likely to feel unsafe or stressful.
-- Penalize major roads, high-speed roads, multi-lane roads, complex junctions,
-  and heavy commercial corridors.
-- Reward protected cycleways, quiet streets, parks, and traffic-free paths.
-
-This specialist is optional for the first version but useful once richer OSM and
-historical incident data are available.
-
-### ML Specialist
-
-Responsibilities:
-
-- Predict cycling time, expected average speed, and expected effort.
-- Use route features, weather, hills, user history, and feedback.
-
-Proposed model:
-
-- Random Forest or gradient-boosted tree model for interpretable tabular route
-  features.
+**ML Specialist**: predict cycling time/effort from route features, weather,
+hills, and history — a Random Forest or gradient-boosted tree over
+interpretable tabular features.
 
 ## Capabilities
 
 Implemented:
 
-- Natural-language route requests.
+- Natural-language route requests, via a supervisor + route-planner
+  specialist LangGraph agent.
 - Map-based departure and destination selection through Mapbox geocoding.
 - Preference chips for quiet, fast, scenic, flat, parks/woods, hilly, avoid
   traffic, and no-rush routes.
-- Cycling route planning through GraphHopper.
+- Cycling route planning through GraphHopper, plus preference-scored routing
+  (quiet/canal/park) over a self-hosted PostGIS/pgRouting graph for Greater
+  London.
 - Weather-aware route responses.
 - TfL road disruption checks.
 - Session-scoped conversation memory.
 - User route history storage after explicit acceptance.
 - Route drawing on the Mapbox map.
+- Installable PWA with a mobile-optimized, Google Maps-style draggable
+  bottom sheet.
+- Experimental native mobile app (Flutter, `mobile/`).
+- LLM-judge eval harness (`biker/evals/`, LangSmith) covering route quality,
+  weather/disruption grounding, and hallucination resistance.
 
 Planned:
 
 - Up to three colored route alternatives on the map.
-- Structured specialist scoring.
-- Quietness, safety, hill, and scenic scores.
-- OSM-derived traffic and comfort proxies.
-- Personalized route ranking.
-- Follow-up updates that reuse the existing destination, previous routes, and
-  selected preferences instead of restarting.
-- Evaluation dashboards and regression test route sets.
+- Structured specialist scoring beyond quiet/canal/park (safety, hill, scenic).
+- Richer OSM-derived traffic and comfort proxies (junction density, speed
+  limits, etc.) feeding the quietness score.
+- Personalized route ranking from route history.
+- Regression test route sets and an evaluation dashboard beyond the current
+  pass/fail CLI output.
 
 ## Evaluation Plan
+
+**Implemented**: `biker/evals/` runs the real agent (`agent.graph.run_turn`) as a
+LangSmith experiment over a fixed case set (`biker/evals/dataset.py`), scored
+by an LLM judge (`biker/evals/judge.py`) across three categories —
+`route_quality` (does the route measurably move toward the stated
+preference, checked against a PostGIS-computed baseline/target, not just the
+model's word for it), `grounding` (does the reply's weather/disruption
+claims match what the tools actually returned this turn), and
+`hallucination` (adversarial cases: out-of-area coordinates, unimplemented
+scores, a fresh user's empty history). Run with `python biker/evals/eval.py`
+(needs `LANGSMITH_API_KEY`, `OPENROUTER_API_KEY`, `POSTGIS_DATABASE_URL`).
+
+The rest of this section is the broader, still-aspirational evaluation plan
+this harness is one concrete piece of.
 
 ### Functional Evaluations
 
@@ -340,7 +301,7 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
-Configure the required API keys in the local environment:
+Configure the required API keys in the local environment (see `.env.example`):
 
 - `MAPBOX_TOKEN`
 - `GRAPHOPPER_API_KEY`
@@ -348,6 +309,11 @@ Configure the required API keys in the local environment:
 - `DEFAULT_MODEL`
 - Provider key for the selected model, such as `OPENAI_API_KEY`,
   `ANTHROPIC_API_KEY`, or an OpenRouter-compatible key.
+- `POSTGIS_DATABASE_URL` — needed for `plan_scored_route` (quiet/canal/park
+  routing). See `biker/db/setup_local_postgres.sh` (local) or
+  `setup_gcloud_vm.sh` (a small remote Postgres+PostGIS+pgRouting VM), then
+  `import_osm.sh` and `migrations/001_score_columns.sql`. Without it, routing
+  still works via GraphHopper (`plan_route`), just without scored preferences.
 
 Start the backend:
 
@@ -360,3 +326,33 @@ Then open:
 ```text
 http://127.0.0.1:8000
 ```
+
+To test from a phone on the same network instead of just your own machine,
+bind to all interfaces and use your machine's LAN IP:
+
+```bash
+uvicorn biker.app.main:app --host 0.0.0.0 --reload
+```
+
+```text
+http://<your-lan-ip>:8000
+```
+
+The frontend is installable as a PWA (Add to Home Screen) once served this way.
+
+### Mobile App (Flutter)
+
+An experimental native rewrite lives in `mobile/`. It talks to the same
+backend `/chat` and `/config` endpoints — point it at your backend with
+`--dart-define=API_BASE=http://<host>:8000` (defaults to the Android
+emulator's loopback alias, `10.0.2.2`). Building it also needs a **separate**
+Mapbox *downloads* token (`MAPBOX_DOWNLOADS_TOKEN`, scope `Downloads:Read`,
+different from the public `MAPBOX_TOKEN`) — set in `~/.gradle/gradle.properties`
+for Android, `~/.netrc` for iOS. See `mobile/README.md`.
+
+### Deployment
+
+`Dockerfile` containerizes the backend (`uvicorn biker.app.main:app`) for
+deployment onto a VM alongside the Postgres/PostGIS instance
+(`biker/db/setup_gcloud_vm.sh`) — see that script's comments for the
+e2-micro/1GB-RAM memory constraints this was built against.
