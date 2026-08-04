@@ -355,8 +355,22 @@ Start the backend:
 uvicorn biker.app.main:app --reload
 ```
 
-Then open:
+Then open the app in a browser:
 
 ```text
 http://127.0.0.1:8000
+```
+
+To spawn it directly in an external browser from the terminal, keep the backend
+running and use one of the following commands in a second terminal:
+
+```bash
+# macOS
+open http://127.0.0.1:8000
+
+# Linux
+xdg-open http://127.0.0.1:8000
+
+# Windows PowerShell
+Start-Process http://127.0.0.1:8000
 ```

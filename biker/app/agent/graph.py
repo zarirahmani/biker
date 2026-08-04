@@ -114,13 +114,13 @@ def _get_model(model: str):
     return init_chat_model(model)
 
 
-def build_agent(user_id: str, model: str | None = None):
+def build_agent(user_id: str, model: str | None = None, route_context: dict | None = None):
     """Build a react agent whose tools are scoped to the given user.
 
     model: a "<provider>:<model>" string, e.g. "openai:gpt-4o-mini".
     Defaults to DEFAULT_MODEL.
     """
-    tools = build_tools(user_id)
+    tools = build_tools(user_id, route_context)
     return create_agent(
         _get_model(model or DEFAULT_MODEL),
         tools,

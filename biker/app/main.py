@@ -72,13 +72,30 @@ def get_config():
 class ChatRequest(BaseModel):
     session_id: str  # ties conversation memory + route history to one user/session
     message: str
+    start: list[float] | None = None
+    destination: dict | None = None
     model: str | None = None  # e.g. "openai:gpt-4o-mini"; defaults to DEFAULT_MODEL
 
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    agent = build_agent(user_id=req.session_id, model=req.model)
+    route_context = None
+    if req.start and req.destination:
+        route_context = {
+            "start": req.start,
+            "end": [req.destination.get("lat"), req.destination.get("lon")],
+        }
+    agent = build_agent(user_id=req.session_id, model=req.model, route_context=route_context)
     config = {"configurable": {"thread_id": req.session_id}}
+    message = req.message
+    if req.start and req.destination:
+        message += (
+            "\n\nCurrent route context from the app state: "
+            f"start [{req.start[0]}, {req.start[1]}], "
+            f"destination {req.destination.get('name', 'selected destination')} "
+            f"[{req.destination.get('lat')}, {req.destination.get('lon')}]. "
+            "For route-change follow-ups, reuse this start and destination unless the rider explicitly changes them."
+        )
 
     # Count prior messages so we only report tool calls from *this* turn --
     # result["messages"] below is the full thread history, not just the delta.
@@ -87,7 +104,7 @@ async def chat(req: ChatRequest):
 
     try:
         result = await agent.ainvoke(
-            {"messages": [("user", req.message)]},
+            {"messages": [("user", message)]},
             config,
         )
     except ImportError as exc:
@@ -100,7 +117,7 @@ async def chat(req: ChatRequest):
     routes = [
         json.loads(m.content)
         for m in result["messages"][prior_count:]
-        if getattr(m, "name", None) in ("plan_route", "plan_scored_route")
+        if getattr(m, "name", None) in ("plan_route", "plan_scored_route", "plan_feature_route")
     ]
 
     return {"reply": result["messages"][-1].content, "routes": routes}

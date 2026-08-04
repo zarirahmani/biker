@@ -4,12 +4,19 @@ from clients import graphhopper, postgis, tfl, weather
 from db import RouteHistory, get_session
 
 
-def build_tools(user_id: str) -> list:
+def build_tools(user_id: str, route_context: dict | None = None) -> list:
     """Build the agent's tools, bound to the requesting user.
 
     Binding user_id via closure (rather than trusting the model to pass it
     as an argument) keeps history reads/writes scoped to the right user.
     """
+
+    def route_points(start: list | None, end: list | None) -> tuple[list, list]:
+        context_start = route_context.get("start") if route_context else None
+        context_end = route_context.get("end") if route_context else None
+        if context_start and context_end and (not start or not end or start == end):
+            return context_start, context_end
+        return start, end
 
     @tool
     def plan_route(start: list, end: list, preference: str = "fastest") -> dict:
@@ -17,6 +24,7 @@ def build_tools(user_id: str) -> list:
 
         preference: one of "fastest", "shortest".
         """
+        start, end = route_points(start, end)
         return graphhopper.plan_route(start, end, preference)
 
     @tool
@@ -51,7 +59,37 @@ def build_tools(user_id: str) -> list:
         Returns distance_km, time_min, route ([lat, lon] points), and what
         percentage of the route is quiet / beside a canal / through a park.
         """
+        start, end = route_points(start, end)
         return postgis.plan_scored_route(start, end, quietness_weight, canal_weight, park_weight)
+
+    @tool
+    def plan_feature_route(
+        start: list,
+        end: list,
+        feature_name: str,
+        feature_type: str | None = None,
+        feature_weight: float = 5.0,
+        quietness_weight: float = 0.0,
+        park_weight: float = 0.0,
+    ) -> dict:
+        """Plan a cycling route that prefers staying near a named map feature.
+
+        Use this when the rider names a specific geographic feature, for
+        example River Thames, Regent's Canal, Victoria Park, Hudson River, or
+        similar. feature_type can be waterway, park, trail, or omitted.
+        Set feature_weight from 0 to 5 based on how strongly the rider wants
+        the route to follow that named feature.
+        """
+        start, end = route_points(start, end)
+        return postgis.plan_feature_route(
+            start,
+            end,
+            feature_name,
+            feature_type,
+            feature_weight,
+            quietness_weight,
+            park_weight,
+        )
 
     @tool
     def get_user_history(limit: int = 5) -> list[dict]:
@@ -98,6 +136,7 @@ def build_tools(user_id: str) -> list:
     return [
         plan_route,
         plan_scored_route,
+        plan_feature_route,
         get_road_disruptions,
         get_weather,
         get_user_history,
