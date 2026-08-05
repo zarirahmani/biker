@@ -4,6 +4,19 @@ import os
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from . import tfl
+
+# How close a road segment has to be to a reported closure to count as
+# affected by it -- wide enough to cover snapping/geocoding noise between
+# TfL's closure geometry and the OSM way, narrow enough not to swallow a
+# parallel street.
+CLOSURE_MATCH_BUFFER_M = 15
+
+# Multiplies (not replaces) a closed segment's cost, so pgr_dijkstra will
+# still return a route through it if it's genuinely the only way through --
+# same "inflate, don't forbid" approach as the preference weights below.
+CLOSURE_COST_MULTIPLIER = 1000
+
 # Separate from db.py's DATABASE_URL: the routing graph (ways, osm_waterways,
 # parks) lives on the self-hosted Postgres+PostGIS+pgRouting VM, while the
 # app's own data (route_history) stays on whatever DATABASE_URL points at
@@ -37,6 +50,19 @@ def _snap_to_vertex(conn, lat: float, lon: float) -> int | None:
     return row.id if row else None
 
 
+def _closed_segments_wkt(segments: list) -> str | None:
+    """Build a MULTILINESTRING WKT literal from closure polylines for
+    interpolation into edge_sql. Coordinates are cast to float before
+    formatting, same guard as the weight clamps above -- this string gets
+    baked directly into SQL text, not bound as a parameter."""
+    lines = []
+    for seg in segments:
+        pts = ",".join(f"{float(lon)} {float(lat)}" for lon, lat in seg)
+        if pts:
+            lines.append(f"({pts})")
+    return f"MULTILINESTRING({','.join(lines)})" if lines else None
+
+
 def plan_scored_route(
     start: list,
     end: list,
@@ -67,17 +93,31 @@ def plan_scored_route(
     min_lon, max_lon = min(lon1, lon2) - pad, max(lon1, lon2) + pad
     min_lat, max_lat = min(lat1, lat2) - pad, max(lat1, lat2) + pad
 
+    # Best-effort: a TfL outage shouldn't block routing, it just means we
+    # route without closure-avoidance for this request.
+    closed_wkt = _closed_segments_wkt(
+        tfl.get_closed_segments(min_lon, min_lat, max_lon, max_lat)
+    )
+    closure_penalty = (
+        f" * CASE WHEN ST_DWithin(geom::geography, "
+        f"ST_GeomFromText('{closed_wkt}', 4326)::geography, {CLOSURE_MATCH_BUFFER_M}) "
+        f"THEN {CLOSURE_COST_MULTIPLIER} ELSE 1 END"
+        if closed_wkt else ""
+    )
+
     # qw/cw/pw are validated floats (clamped above) -- interpolated directly
     # since pgr_dijkstra's inner edge query can't be parameterised the
     # normal way. Everything else (coordinates, ids) stays properly bound.
+    # closed_wkt is built only from floats cast out of TfL's own coordinates
+    # (see _closed_segments_wkt), so it's likewise safe to interpolate.
     edge_sql = (
         f"SELECT id, source, target, "
-        f"length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
+        f"(length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
         f"               + {cw}*(1-beside_canal_score) "
-        f"               + {pw}*(1-through_park_score)) AS cost, "
-        f"length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
+        f"               + {pw}*(1-through_park_score))){closure_penalty} AS cost, "
+        f"(length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
         f"               + {cw}*(1-beside_canal_score) "
-        f"               + {pw}*(1-through_park_score)) AS reverse_cost "
+        f"               + {pw}*(1-through_park_score))){closure_penalty} AS reverse_cost "
         f"FROM ways "
         f"WHERE geom && ST_MakeEnvelope({min_lon}, {min_lat}, {max_lon}, {max_lat}, 4326)"
     )
