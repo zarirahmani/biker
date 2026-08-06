@@ -6,3 +6,5 @@ __pycache__/
 biker/app/data/
 biker/db/backups/
 /build/
+demo/*.key
+demo/*.mov

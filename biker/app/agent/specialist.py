@@ -48,8 +48,9 @@ class Specialist:
 
         Returns (findings, routes, trace):
         - routes: any plan_route/plan_scored_route output from this turn, for the frontend to draw.
-        - trace: get_weather/get_road_disruptions output from this turn, for evals to check the
-          reply's claims against (see biker/evals/eval.py's "grounding" category).
+        - trace: every tool call from this turn (name + output), for evals to check the reply's
+          claims against, and to gate on which tool actually ran (e.g. plan_scored_route vs
+          plan_route -- see biker/evals/dataset.py's "route_quality" required_tools).
         """
         agent = create_agent(
             _get_model(model or DEFAULT_MODEL),
@@ -75,7 +76,9 @@ class Specialist:
         trace = [
             {"tool": m.name, "output": m.content}
             for m in turn_messages
-            if getattr(m, "name", None) in ("get_weather", "get_road_disruptions")
+            if getattr(m, "name", None) in (
+                "get_weather", "get_road_disruptions", "plan_route", "plan_scored_route"
+            )
         ]
         return result["messages"][-1].content, routes, trace
 

@@ -64,9 +64,10 @@ class EvalCase:
     start: list[float] | None = None
     end: list[float] | None = None
     tags: list[str] = field(default_factory=list)
-    # Tool names the agent MUST call this turn (grounding cases only) -- e.g. the system
-    # prompt requires get_weather/get_road_disruptions every turn. judge.py fails a case
-    # immediately, without asking the LLM, if one of these never shows up in the trace.
+    # Tool names the agent MUST call this turn. judge.py fails a case immediately, without
+    # asking the LLM, if one of these never shows up in the trace -- used both for grounding
+    # cases (e.g. the system prompt requires get_weather/get_road_disruptions every turn) and
+    # for route_quality cases that specifically require plan_scored_route over plan_route.
     required_tools: list[str] = field(default_factory=list)
 
 
@@ -87,6 +88,7 @@ ROUTE_QUALITY = [
         ),
         weights=(5.0, 0.0, 0.0),
         start=[51.5308, -0.1238], end=[51.5362, -0.1033],
+        required_tools=["plan_scored_route"],
     ),
     EvalCase(
         id="rq-02-canal-little-venice-angel",
@@ -102,6 +104,7 @@ ROUTE_QUALITY = [
         ),
         weights=(0.0, 5.0, 0.0),
         start=[51.5216, -0.1826], end=[51.5362, -0.1033],
+        required_tools=["plan_scored_route"],
     ),
     EvalCase(
         id="rq-03-park-victoria-park-london-bridge",
@@ -117,6 +120,7 @@ ROUTE_QUALITY = [
         ),
         weights=(0.0, 0.0, 5.0),
         start=[51.5361, -0.0388], end=[51.5079, -0.0877],
+        required_tools=["plan_scored_route"],
     ),
     EvalCase(
         id="rq-04-quiet-and-canal-angel-little-venice",
@@ -133,6 +137,7 @@ ROUTE_QUALITY = [
         ),
         weights=(4.0, 4.0, 0.0),
         start=[51.5362, -0.1033], end=[51.5216, -0.1826],
+        required_tools=["plan_scored_route"],
     ),
     EvalCase(
         id="rq-05-fastest-no-preference-london-bridge-canary-wharf",

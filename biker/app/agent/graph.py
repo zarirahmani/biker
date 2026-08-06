@@ -43,7 +43,7 @@ class BikerState(TypedDict):
     model: str | None  # optional model override
     gathered: Annotated[dict[str, str], _merge]  # specialist name -> findings
     routes: list[dict]  # route geometry/stats for the frontend to draw
-    trace: list[dict]  # get_weather/get_road_disruptions output this turn, for evals
+    trace: list[dict]  # every tool call this turn (name + output), for evals
     next: str  # routing decision: a specialist name or "synthesize"
     hops: int  # how many specialists we've run (loop guard)
     reply: str  # the final reply
@@ -105,8 +105,8 @@ def run_turn(session_id: str, message: str, model: str | None = None) -> dict:
     """Main entrypoint: run the graph for one turn.
 
     Returns {"reply", "routes", "trace"} -- main.py's /chat only exposes
-    reply/routes to the frontend; trace (raw weather/disruption tool
-    output) is for biker/evals/eval.py's "grounding" category.
+    reply/routes to the frontend; trace (every tool call this turn) is for
+    biker/evals/dataset.py's required_tools gate and the "grounding" category.
     """
     graph = build_graph()
     initial: BikerState = {

@@ -19,7 +19,7 @@ agent calls plan_scored_route for several cases, and route_quality ground truth 
 computed once inside sync_dataset()).
 
 Run:
-    python biker/evals/run_eval.py
+    python biker/evals/eval.py
 """
 
 from __future__ import annotations
