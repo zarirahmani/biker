@@ -11,6 +11,11 @@ from . import tfl
 # TfL's closure geometry and the OSM way, narrow enough not to swallow a
 # parallel street.
 CLOSURE_MATCH_BUFFER_M = 15
+# The same buffer in degrees, for the index-friendly bbox prefilter before the
+# exact metre check. 1 degree of longitude is only ~69km at London's latitude
+# (vs ~111km for latitude), so size it for longitude -- over-wide is fine,
+# the exact ST_DWithin check after it decides.
+CLOSURE_BBOX_PAD_DEG = CLOSURE_MATCH_BUFFER_M / 60_000
 
 # Multiplies (not replaces) a closed segment's cost, so pgr_dijkstra will
 # still return a route through it if it's genuinely the only way through --
@@ -98,35 +103,65 @@ def plan_scored_route(
     closed_wkt = _closed_segments_wkt(
         tfl.get_closed_segments(min_lon, min_lat, max_lon, max_lat)
     )
-    closure_penalty = (
-        f" * CASE WHEN ST_DWithin(geom::geography, "
-        f"ST_GeomFromText('{closed_wkt}', 4326)::geography, {CLOSURE_MATCH_BUFFER_M}) "
-        f"THEN {CLOSURE_COST_MULTIPLIER} ELSE 1 END"
-        if closed_wkt else ""
-    )
-
-    # qw/cw/pw are validated floats (clamped above) -- interpolated directly
-    # since pgr_dijkstra's inner edge query can't be parameterised the
-    # normal way. Everything else (coordinates, ids) stays properly bound.
-    # closed_wkt is built only from floats cast out of TfL's own coordinates
-    # (see _closed_segments_wkt), so it's likewise safe to interpolate.
-    edge_sql = (
-        f"SELECT id, source, target, "
-        f"(length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
-        f"               + {cw}*(1-beside_canal_score) "
-        f"               + {pw}*(1-through_park_score))){closure_penalty} AS cost, "
-        f"(length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
-        f"               + {cw}*(1-beside_canal_score) "
-        f"               + {pw}*(1-through_park_score))){closure_penalty} AS reverse_cost "
-        f"FROM ways "
-        f"WHERE geom && ST_MakeEnvelope({min_lon}, {min_lat}, {max_lon}, {max_lat}, 4326)"
-    )
 
     with _get_engine().connect() as conn:
         source_id = _snap_to_vertex(conn, lat1, lon1)
         target_id = _snap_to_vertex(conn, lat2, lon2)
         if source_id is None or target_id is None:
             raise ValueError("Could not snap start/end to the routing graph.")
+
+        # Find the closure-affected edges once, up front, via the ways.geom
+        # spatial index (&& against each closure line's padded bbox), then
+        # run the exact metre check only on those candidates. Checking every
+        # edge in the box inside edge_sql instead meant ~250k edges x every
+        # closure x cost+reverse_cost exact geography distances per request
+        # -- ~200s on the small VM, past Cloudflare's 100s limit (HTTP 524).
+        closed_ids: list[int] = []
+        if closed_wkt:
+            closed_ids = [
+                row.id
+                for row in conn.execute(
+                    text(
+                        "SELECT DISTINCT w.id FROM ways w JOIN ("
+                        "  SELECT (ST_Dump(ST_GeomFromText(:wkt, 4326))).geom AS g"
+                        ") c ON w.geom && ST_Expand(c.g, :pad_deg) "
+                        "AND ST_DWithin(w.geom::geography, c.g::geography, :buf_m)"
+                    ),
+                    {
+                        "wkt": closed_wkt,
+                        "pad_deg": CLOSURE_BBOX_PAD_DEG,
+                        "buf_m": CLOSURE_MATCH_BUFFER_M,
+                    },
+                )
+            ]
+        # Joined in (hash join, one pass) rather than `id = ANY(array)`, which
+        # scans the whole ~1-2k id array for each of the ~250k edges.
+        closure_join = (
+            f" LEFT JOIN (SELECT unnest('{{{','.join(str(int(i)) for i in closed_ids)}}}'::bigint[]) AS closed_id) cl"
+            f" ON cl.closed_id = ways.id"
+            if closed_ids else ""
+        )
+        closure_penalty = (
+            f" * CASE WHEN cl.closed_id IS NOT NULL THEN {CLOSURE_COST_MULTIPLIER} ELSE 1 END"
+            if closed_ids else ""
+        )
+
+        # qw/cw/pw are validated floats (clamped above) -- interpolated directly
+        # since pgr_dijkstra's inner edge query can't be parameterised the
+        # normal way. Everything else (coordinates, ids) stays properly bound.
+        # closed_ids are integers straight from our own ways table, cast with
+        # int() above, so they're likewise safe to interpolate.
+        edge_sql = (
+            f"SELECT ways.id, source, target, "
+            f"(length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
+            f"               + {cw}*(1-beside_canal_score) "
+            f"               + {pw}*(1-through_park_score))){closure_penalty} AS cost, "
+            f"(length_m * (1 + {qw}*(1-COALESCE(quietness_score,0.5)) "
+            f"               + {cw}*(1-beside_canal_score) "
+            f"               + {pw}*(1-through_park_score))){closure_penalty} AS reverse_cost "
+            f"FROM ways{closure_join} "
+            f"WHERE ways.geom && ST_MakeEnvelope({min_lon}, {min_lat}, {max_lon}, {max_lat}, 4326)"
+        )
 
         rows = conn.execute(
             text(
