@@ -24,6 +24,7 @@ MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
 
 from agent.graph import run_turn
 from db import init_db
+from voice import router as voice_router
 
 app = FastAPI()
 app.add_middleware(
@@ -33,6 +34,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+app.include_router(voice_router)
 
 
 @app.on_event("startup")

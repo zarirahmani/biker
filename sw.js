@@ -1,6 +1,6 @@
-// Caches only the static app shell -- /chat, /config, and anything else
+// Caches only the static app shell -- /chat, /config, /stt, /tts, and anything else
 // dynamic always goes straight to the network, never served stale.
-const CACHE_NAME = "biker-shell-v5";
+const CACHE_NAME = "biker-shell-v6";
 const SHELL_ASSETS = ["/", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -19,7 +19,7 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/chat") || url.pathname.startsWith("/config")) return;
+  if (["/chat", "/config", "/stt", "/tts"].some((p) => url.pathname.startsWith(p))) return;
 
   event.respondWith(caches.match(event.request).then((cached) => cached || fetch(event.request)));
 });

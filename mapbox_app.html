@@ -140,6 +140,19 @@
       cursor: pointer;
     }
 
+    #mic-btn {
+      width: 42px;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      background: white;
+      font-size: 18px;
+      cursor: pointer;
+    }
+    #mic-btn.listening { background: #e0463a; border-color: #e0463a; animation: pulse 1s infinite; }
+    #mic-btn.thinking  { background: #f2c14e; border-color: #f2c14e; }
+    #mic-btn.speaking  { background: #2fbf71; border-color: #2fbf71; }
+    @keyframes pulse { 50% { opacity: 0.6; } }
+
     .route-badge {
       font-size: 12px;
       padding: 4px 8px;
@@ -216,6 +229,7 @@
   <button id="find-route">Find my route</button>
   <div id="input-row">
     <input id="chat-input" type="text" placeholder="Type a message..." />
+    <button id="mic-btn" title="Tap to talk (tap while Biker speaks to interrupt)">🎙️</button>
     <button id="send-btn">Send</button>
   </div>
 </div>
@@ -474,11 +488,221 @@
       const data = JSON.parse(text);
       addBubble(data.reply, "agent");
       if (data.routes?.length) drawRoutes(data.routes);
+      return data.reply;
     } catch (err) {
       addBubble(`Something went wrong talking to the backend: ${err}`, "agent");
     } finally {
       findBtn.disabled = false;
     }
+    return null;
+  }
+
+  // --- Voice layer: mic -> /stt -> /chat -> /tts -> speaker -----------------
+  // Deliberately the naive "wait for silence, then reply" cascade, instrumented
+  // so its turn-taking failures can be measured rather than just noticed.
+  // URL overrides for A/B runs: ?stt=deepgram&tts=elevenlabs&silence_ms=800
+  const params = new URLSearchParams(location.search);
+  const VOICE = {
+    stt: params.get("stt") || "",            // "" -> server default (STT_PROVIDER)
+    tts: params.get("tts") || "",            // "" -> server default (TTS_PROVIDER)
+    silenceMs: Number(params.get("silence_ms")) || 1200, // end-of-turn silence threshold
+    rmsThreshold: 0.015,                     // mic level counted as "speaking"
+    noSpeechTimeoutMs: 8000,
+  };
+  const micBtn = document.getElementById("mic-btn");
+  let audioCtx = null;
+  let recording = null;  // { rec, stop(reason) }
+  let playback = null;   // { source, turn }
+  let turnCounter = 0;
+  const voiceLog = JSON.parse(localStorage.getItem("biker_voice_log") || "[]");
+
+  function setMicState(s) {
+    micBtn.className = s || "";
+  }
+
+  function logTurn(turn) {
+    const d = (a, b) => (turn[a] != null && turn[b] != null ? Math.round(turn[b] - turn[a]) : null);
+    const entry = {
+      id: turn.id,
+      session_id: sessionId,
+      started_at: turn.started_at,
+      stt_provider: turn.stt_provider,
+      tts_provider: turn.tts_provider,
+      silence_ms: VOICE.silenceMs,
+      endpoint: turn.endpoint,                          // silence | manual | no_speech
+      transcript: turn.transcript ?? null,
+      reply: turn.reply ?? null,
+      speech_ms: d("t_speech_start", "t_last_voice"),
+      endpoint_wait_ms: d("t_last_voice", "t_endpoint"), // silence we waited before acting
+      stt_ms: d("t_endpoint", "t_transcript"),
+      agent_ms: d("t_chat_start", "t_chat_done"),
+      tts_ms: d("t_chat_done", "t_audio_start"),
+      response_gap_ms: d("t_last_voice", "t_audio_start"), // user stops talking -> Biker starts
+      audio_ms: d("t_audio_start", "t_audio_end"),
+      stt_server_ms: turn.stt_server_ms ?? null,
+      tts_server_ms: turn.tts_server_ms ?? null,
+      barged_in: !!turn.barged_in,
+      barge_in_after_ms: d("t_audio_start", "t_barge_in"),
+      reply_suppressed: !!turn.reply_suppressed,         // user started a new turn before reply
+      error: turn.error ?? null,
+    };
+    voiceLog.push(entry);
+    localStorage.setItem("biker_voice_log", JSON.stringify(voiceLog));
+    console.table([entry]);
+  }
+
+  // From the dev console: downloadVoiceLog() / clearVoiceLog()
+  window.downloadVoiceLog = () => {
+    const blob = new Blob([JSON.stringify(voiceLog, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `biker-voice-log-${new Date().toISOString().slice(0, 19)}.json`;
+    a.click();
+  };
+  window.clearVoiceLog = () => { voiceLog.length = 0; localStorage.removeItem("biker_voice_log"); };
+
+  micBtn.onclick = async () => {
+    // AudioContext must be created/resumed inside a user gesture (iOS Safari).
+    audioCtx ??= new AudioContext();
+    await audioCtx.resume();
+    if (recording) { recording.stop("manual"); return; }
+    if (playback) bargeIn();
+    startRecording().catch((err) => {
+      setMicState("");
+      addBubble(`Microphone unavailable: ${err.message || err}`, "agent");
+    });
+  };
+
+  function bargeIn() {
+    const { source, turn } = playback;
+    playback = null;
+    turn.barged_in = true;
+    turn.t_barge_in = performance.now();
+    source.onended = null;
+    source.stop();
+    logTurn(turn);
+  }
+
+  async function startRecording() {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true },
+    });
+    const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+      .find((t) => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(stream, mimeType ? { mimeType } : {});
+    const chunks = [];
+    rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+
+    // Energy-based end-of-turn detection: the "wait for silence" baseline.
+    const src = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    src.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+
+    const turn = {
+      id: ++turnCounter,
+      started_at: new Date().toISOString(),
+      stt_provider: VOICE.stt || "default",
+      tts_provider: VOICE.tts || "default",
+      t_mic_on: performance.now(),
+    };
+    let heardVoice = false;
+    let lastVoice = null;
+
+    const timer = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      const rms = Math.sqrt(buf.reduce((s, x) => s + x * x, 0) / buf.length);
+      const now = performance.now();
+      if (rms > VOICE.rmsThreshold) {
+        if (!heardVoice) turn.t_speech_start = now;
+        heardVoice = true;
+        lastVoice = now;
+      } else if (heardVoice && now - lastVoice > VOICE.silenceMs) {
+        stop("silence");
+      } else if (!heardVoice && now - turn.t_mic_on > VOICE.noSpeechTimeoutMs) {
+        stop("no_speech");
+      }
+    }, 30);
+
+    function stop(reason) {
+      if (recording?.rec !== rec) return;
+      clearInterval(timer);
+      recording = null;
+      turn.endpoint = reason;
+      turn.t_endpoint = performance.now();
+      turn.t_last_voice = lastVoice ?? turn.t_endpoint;
+      turn.t_speech_start ??= turn.t_last_voice;
+      rec.stop();
+    }
+
+    rec.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      src.disconnect();
+      handleUtterance(turn, new Blob(chunks, { type: rec.mimeType || "audio/webm" }));
+    };
+
+    recording = { rec, stop };
+    rec.start();
+    setMicState("listening");
+  }
+
+  async function handleUtterance(turn, blob) {
+    if (turn.endpoint === "no_speech") { setMicState(""); logTurn(turn); return; }
+    setMicState("thinking");
+    try {
+      const sttUrl = `${API_BASE}/stt${VOICE.stt ? `?provider=${VOICE.stt}` : ""}`;
+      const res = await fetch(sttUrl, { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
+      if (!res.ok) throw new Error(`STT ${res.status}: ${await res.text()}`);
+      const stt = await res.json();
+      turn.t_transcript = performance.now();
+      turn.stt_server_ms = stt.ms;
+      turn.stt_provider = stt.provider;
+      turn.transcript = stt.text;
+      if (!stt.text) { addBubble("(Didn't catch that -- try again?)", "agent"); throw new Error("empty transcript"); }
+
+      turn.t_chat_start = performance.now();
+      const reply = await sendMessage(stt.text);
+      turn.t_chat_done = performance.now();
+      if (!reply) throw new Error("no reply from /chat");
+      turn.reply = reply;
+
+      // User already started a new turn while the agent was thinking:
+      // a late reply would talk over them, so don't speak it.
+      if (recording) { turn.reply_suppressed = true; logTurn(turn); return; }
+      await speak(reply, turn);
+    } catch (err) {
+      turn.error = String(err.message || err);
+      if (!recording) setMicState("");
+      logTurn(turn);
+    }
+  }
+
+  async function speak(text, turn) {
+    const res = await fetch(`${API_BASE}/tts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, provider: VOICE.tts || null }),
+    });
+    if (!res.ok) throw new Error(`TTS ${res.status}: ${await res.text()}`);
+    turn.tts_server_ms = Number(res.headers.get("X-Ms")) || null;
+    turn.tts_provider = res.headers.get("X-Provider") || turn.tts_provider;
+    const audio = await audioCtx.decodeAudioData(await res.arrayBuffer());
+    if (recording) { turn.reply_suppressed = true; logTurn(turn); return; }
+
+    const source = audioCtx.createBufferSource();
+    source.buffer = audio;
+    source.connect(audioCtx.destination);
+    source.onended = () => {
+      turn.t_audio_end = performance.now();
+      playback = null;
+      if (!recording) setMicState("");
+      logTurn(turn);
+    };
+    playback = { source, turn };
+    source.start();
+    turn.t_audio_start = performance.now();
+    setMicState("speaking");
   }
 
   function drawRoutes(routes) {
