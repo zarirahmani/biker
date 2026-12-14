@@ -1,9 +1,13 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
 import 'package:uuid/uuid.dart';
 
 import 'api_client.dart';
+import 'voice.dart';
 
 // Same fallback used by mapbox_app.html when geolocation is unavailable/denied.
 const List<double> _defaultStart = [51.5074, -0.1278]; // London
@@ -102,6 +106,8 @@ class _ChatMessage {
   final bool isUser;
 }
 
+enum _VoiceState { idle, listening, thinking, speaking }
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.mapboxToken});
   final String mapboxToken;
@@ -110,7 +116,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final String _sessionId = const Uuid().v4();
   final TextEditingController _destinationController = TextEditingController();
   final TextEditingController _chatController = TextEditingController();
@@ -131,6 +137,40 @@ class _HomeScreenState extends State<HomeScreen> {
     _ChatMessage('Where would you like to cycle?', false),
   ];
   final List<String> _routeBadges = [];
+
+  final VoiceRecorder _recorder = VoiceRecorder();
+  final VoicePlayer _player = VoicePlayer();
+  _VoiceState _voice = _VoiceState.idle;
+  int _voiceTurn = 0; // bumped to abandon the current spoken turn
+  Uint8List? _fillerAudio;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _voiceTurn++;
+    _recorder.dispose();
+    _player.dispose();
+    _destinationController.dispose();
+    _chatController.dispose();
+    _chatScroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Never keep the mic open in the background. Not `inactive`: the mic
+    // permission prompt itself causes that.
+    if (state == AppLifecycleState.paused) {
+      _recorder.cancel();
+      _player.stop();
+    }
+  }
 
   Future<void> _onMapCreated(MapboxMap map) async {
     _mapboxMap = map;
@@ -262,18 +302,135 @@ class _HomeScreenState extends State<HomeScreen> {
     await _sendMessage(text);
   }
 
-  Future<void> _sendMessage(String message, {bool silent = false}) async {
+  /// Returns Biker's reply, or null if the request failed.
+  Future<String?> _sendMessage(String message, {bool silent = false}) async {
     if (!silent) _addBubble(message, true);
     setState(() => _sending = true);
     try {
       final result = await sendChatMessage(_sessionId, message);
+      if (!mounted) return null;
       _addBubble(result.reply, false);
       if (result.routes.isNotEmpty) await _drawRoutes(result.routes);
+      return result.reply;
     } catch (err) {
-      _addBubble('Something went wrong talking to the backend: $err', false);
+      if (mounted) {
+        _addBubble('Something went wrong talking to the backend: $err', false);
+      }
+      return null;
     } finally {
-      setState(() => _sending = false);
+      if (mounted) setState(() => _sending = false);
     }
+  }
+
+  Future<void> _onMicPressed() async {
+    switch (_voice) {
+      case _VoiceState.listening:
+        await _recorder.stop(); // done talking: send it
+      case _VoiceState.thinking:
+        break; // button is disabled
+      case _VoiceState.speaking:
+        _voiceTurn++; // interrupt Biker and listen again
+        await _player.stop();
+        await _runVoiceTurn();
+      case _VoiceState.idle:
+        await _runVoiceTurn();
+    }
+  }
+
+  /// One spoken exchange: listen, transcribe, ask Biker, read the reply aloud.
+  Future<void> _runVoiceTurn() async {
+    final turn = ++_voiceTurn;
+    bool current() => mounted && turn == _voiceTurn;
+    void show(_VoiceState state) {
+      if (current()) setState(() => _voice = state);
+    }
+
+    show(_VoiceState.listening);
+    try {
+      if (!await _recorder.hasPermission()) {
+        if (current()) {
+          _addBubble(
+            'I need the microphone to hear you. Turn it on in '
+            'Settings > Apps > Biker.',
+            false,
+          );
+        }
+        return;
+      }
+      if (!current()) return;
+      final audio = await _recorder.record();
+      if (!current() || audio == null) return;
+
+      show(_VoiceState.thinking);
+      final text = await transcribe(audio);
+      if (!current()) return;
+      if (text.isEmpty) {
+        _addBubble(
+          "Sorry, I didn't catch that. Tap the mic to try again.",
+          false,
+        );
+        return;
+      }
+
+      var replied = false;
+      final filler = _playFiller(() => current() && !replied);
+      final reply = await _sendMessage(text);
+      replied = true;
+      if (!current() || reply == null || reply.trim().isEmpty) return;
+
+      final speech = await synthesize(reply);
+      await filler; // let a filler that already started finish
+      if (!current()) return;
+      show(_VoiceState.speaking);
+      await _player.play(speech);
+    } catch (err) {
+      if (current()) _addBubble('Voice problem: $err', false);
+    } finally {
+      show(_VoiceState.idle);
+    }
+  }
+
+  /// Routes take 15-20s, which is a long silence after speaking. Says
+  /// something short if the reply isn't back quickly; never worth an error.
+  Future<void> _playFiller(bool Function() stillWaiting) async {
+    try {
+      final audio = _fillerAudio ??= await synthesize(
+        'Okay, let me check that.',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      if (stillWaiting()) await _player.play(audio);
+    } catch (_) {}
+  }
+
+  Widget _buildMicButton() {
+    final (icon, color, label) = switch (_voice) {
+      _VoiceState.idle => (Icons.mic, null, 'Talk to Biker'),
+      _VoiceState.listening => (
+        Icons.stop,
+        const Color(0xFFE0463A),
+        'Stop and send',
+      ),
+      _VoiceState.thinking => (Icons.hourglass_top, null, 'Biker is thinking'),
+      _VoiceState.speaking => (
+        Icons.mic,
+        const Color(0xFF2FBF71),
+        'Interrupt and talk',
+      ),
+    };
+    final busy =
+        _voice == _VoiceState.thinking ||
+        (_sending && _voice == _VoiceState.idle);
+    return IconButton.filled(
+      tooltip: label,
+      onPressed: busy ? null : _onMicPressed,
+      style: color == null
+          ? null
+          : IconButton.styleFrom(
+              backgroundColor: color,
+              foregroundColor: Colors.white,
+            ),
+      icon: Icon(icon),
+    );
   }
 
   Future<void> _drawRoutes(List<RouteResult> routes) async {
@@ -470,15 +627,22 @@ class _HomeScreenState extends State<HomeScreen> {
                         Expanded(
                           child: TextField(
                             controller: _chatController,
-                            decoration: const InputDecoration(
-                              hintText: 'Type a message...',
+                            decoration: InputDecoration(
+                              hintText: switch (_voice) {
+                                _VoiceState.idle => 'Type a message...',
+                                _VoiceState.listening => 'Listening...',
+                                _VoiceState.thinking => 'Thinking...',
+                                _VoiceState.speaking => 'Tap mic to interrupt',
+                              },
                               isDense: true,
-                              border: OutlineInputBorder(),
+                              border: const OutlineInputBorder(),
                             ),
                             onSubmitted: (_) => _submitTypedMessage(),
                           ),
                         ),
                         const SizedBox(width: 8),
+                        _buildMicButton(),
+                        const SizedBox(width: 4),
                         IconButton.filled(
                           onPressed: _sending ? null : _submitTypedMessage,
                           icon: const Icon(Icons.send),

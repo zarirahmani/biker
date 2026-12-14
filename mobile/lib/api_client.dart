@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -80,6 +81,37 @@ Future<ChatResult> sendChatMessage(String sessionId, String message) async {
       );
     }).toList(),
   );
+}
+
+/// Speech to text. [audio] is AAC in an m4a file; returns '' if no words were
+/// recognised.
+Future<String> transcribe(Uint8List audio) async {
+  final res = await http
+      .post(
+        Uri.parse('$apiBase/stt'),
+        headers: {'Content-Type': 'audio/mp4'},
+        body: audio,
+      )
+      .timeout(const Duration(seconds: 40));
+  if (res.statusCode != 200) {
+    throw Exception('Speech recognition error ${res.statusCode}: ${res.body}');
+  }
+  return (jsonDecode(res.body) as Map<String, dynamic>)['text'] as String;
+}
+
+/// Text to speech. Returns mp3 audio.
+Future<Uint8List> synthesize(String text) async {
+  final res = await http
+      .post(
+        Uri.parse('$apiBase/tts'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'text': text}),
+      )
+      .timeout(const Duration(seconds: 40));
+  if (res.statusCode != 200) {
+    throw Exception('Speech error ${res.statusCode}: ${res.body}');
+  }
+  return res.bodyBytes;
 }
 
 /// Forward geocode via Mapbox's Geocoding API directly -- mirrors what
