@@ -23,7 +23,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from agent.prompts import SPECIALIST_PROMPT
 from agent.tools import build_tools
 
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:qwen/qwen3.7-plus")
+DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:deepseek/deepseek-v4.1-flash")
 
 # In-memory, keyed by thread_id (session_id) -- conversation survives for the
 # life of this process. Swap for PostgresSaver once history needs to survive
