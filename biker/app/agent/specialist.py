@@ -23,7 +23,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from agent.prompts import SPECIALIST_PROMPT
 from agent.tools import build_tools
 
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:qwen/qwen3-vl-32b-instruct")
+DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:qwen/qwen3.7-plus")
 
 # In-memory, keyed by thread_id (session_id) -- conversation survives for the
 # life of this process. Swap for PostgresSaver once history needs to survive
@@ -33,6 +33,12 @@ _checkpointer = MemorySaver()
 
 @lru_cache(maxsize=8)
 def _get_model(model: str):
+    if model.startswith("openrouter:"):
+        # Reasoning models (e.g. qwen3.7-plus) think by default: ~1,600 hidden
+        # tokens and ~28s even for "hi", and the agent makes several model calls
+        # per turn -- enough to blow Cloudflare's 100s limit (HTTP 524). Off
+        # unless a model really needs it; voice turns need fast first replies.
+        return init_chat_model(model, reasoning={"enabled": False})
     return init_chat_model(model)
 
 
