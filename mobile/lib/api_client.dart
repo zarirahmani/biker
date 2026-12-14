@@ -4,12 +4,12 @@ import 'package:http/http.dart' as http;
 
 /// Base URL of the FastAPI backend (biker/app/main.py).
 ///
-/// Defaults to the Android emulator's host-loopback alias. Override for iOS
-/// simulator, a physical device, or a deployed backend with:
+/// Defaults to the deployed backend. Override for local testing (simulator,
+/// a device via a tunnel, or the Android emulator at http://10.0.2.2:8000):
 ///   flutter run --dart-define=API_BASE=http://192.168.1.23:8000
 const String apiBase = String.fromEnvironment(
   'API_BASE',
-  defaultValue: 'http://10.0.2.2:8000',
+  defaultValue: 'https://bike.biker-app.uk',
 );
 
 class ChatResult {
