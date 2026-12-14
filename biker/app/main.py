@@ -88,7 +88,10 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest):
+def chat(req: ChatRequest):
+    # Plain `def`, not `async def`: run_turn blocks for seconds (LLM + routing
+    # query), so FastAPI must run it in its threadpool. On the event loop it
+    # would freeze every other request, page loads included.
     try:
         result = run_turn(session_id=req.session_id, message=req.message, model=req.model)
     except ImportError as exc:

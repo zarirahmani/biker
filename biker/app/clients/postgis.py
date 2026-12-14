@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -21,6 +22,11 @@ CLOSURE_BBOX_PAD_DEG = CLOSURE_MATCH_BUFFER_M / 60_000
 # still return a route through it if it's genuinely the only way through --
 # same "inflate, don't forbid" approach as the preference weights below.
 CLOSURE_COST_MULTIPLIER = 1000
+
+# One routing query at a time: each loads ~250k edges into memory, and the DB
+# shares a 1GB VM with this app. Concurrent requests wait here for their turn
+# (the rest of each turn still runs in parallel).
+_ROUTING_SLOT = threading.Semaphore(1)
 
 # Separate from db.py's DATABASE_URL: the routing graph (ways, osm_waterways,
 # parks) lives on the self-hosted Postgres+PostGIS+pgRouting VM, while the
@@ -104,7 +110,7 @@ def plan_scored_route(
         tfl.get_closed_segments(min_lon, min_lat, max_lon, max_lat)
     )
 
-    with _get_engine().connect() as conn:
+    with _ROUTING_SLOT, _get_engine().connect() as conn:
         source_id = _snap_to_vertex(conn, lat1, lon1)
         target_id = _snap_to_vertex(conn, lat2, lon2)
         if source_id is None or target_id is None:
