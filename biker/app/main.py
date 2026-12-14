@@ -22,6 +22,10 @@ load_dotenv(ENV_PATH)
 
 MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
 
+# /chat is public, so a caller-chosen model would let anyone spend our API
+# credit on an expensive one. Off unless enabled for local model comparisons.
+ALLOW_MODEL_OVERRIDE = os.getenv("ALLOW_MODEL_OVERRIDE", "").lower() in ("1", "true")
+
 from agent.graph import run_turn
 from db import init_db
 from voice import router as voice_router
@@ -84,7 +88,7 @@ def get_config():
 class ChatRequest(BaseModel):
     session_id: str  # ties conversation memory + route history to one user/session
     message: str
-    model: str | None = None  # e.g. "openai:gpt-4o-mini"; defaults to DEFAULT_MODEL
+    model: str | None = None  # needs ALLOW_MODEL_OVERRIDE; defaults to DEFAULT_MODEL
 
 
 @app.post("/chat")
@@ -92,6 +96,8 @@ def chat(req: ChatRequest):
     # Plain `def`, not `async def`: run_turn blocks for seconds (LLM + routing
     # query), so FastAPI must run it in its threadpool. On the event loop it
     # would freeze every other request, page loads included.
+    if req.model and not ALLOW_MODEL_OVERRIDE:
+        raise HTTPException(status_code=403, detail="Choosing a model is disabled on this server.")
     try:
         result = run_turn(session_id=req.session_id, message=req.message, model=req.model)
     except ImportError as exc:
