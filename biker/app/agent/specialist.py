@@ -20,7 +20,7 @@ from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langgraph.checkpoint.memory import MemorySaver
 
-from agent.prompts import SPECIALIST_PROMPT
+from agent.prompts import LOCATION_MESSAGE, LOCATION_PROMPT, SPECIALIST_PROMPT
 from agent.tools import build_tools
 
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter:deepseek/deepseek-v4.1-flash")
@@ -48,7 +48,11 @@ class Specialist:
     description: str  # one line the supervisor reads when choosing a route
 
     def run(
-        self, message: str, user_id: str, model: str | None = None
+        self,
+        message: str,
+        user_id: str,
+        model: str | None = None,
+        location: tuple[float, float] | None = None,
     ) -> tuple[str, list[dict], list[dict]]:
         """Run this specialist's own tool-calling loop for one turn.
 
@@ -58,10 +62,16 @@ class Specialist:
           claims against, and to gate on which tool actually ran (e.g. plan_scored_route vs
           plan_route -- see biker/evals/dataset.py's "route_quality" required_tools).
         """
+        system_prompt = SPECIALIST_PROMPT
+        if location:
+            system_prompt += LOCATION_PROMPT
+            message = LOCATION_MESSAGE.format(
+                lat=location[0], lon=location[1], message=message
+            )
         agent = create_agent(
             _get_model(model or DEFAULT_MODEL),
             build_tools(user_id),
-            system_prompt=SPECIALIST_PROMPT,
+            system_prompt=system_prompt,
             checkpointer=_checkpointer,
         )
         config = {"configurable": {"thread_id": user_id}}

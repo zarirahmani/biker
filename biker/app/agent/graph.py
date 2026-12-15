@@ -41,6 +41,7 @@ class BikerState(TypedDict):
     message: str  # the rider's message this turn
     user_id: str  # session_id -- scopes tool access + specialist conversation memory
     model: str | None  # optional model override
+    location: tuple[float, float] | None  # rider's current (lat, lon), if shared
     gathered: Annotated[dict[str, str], _merge]  # specialist name -> findings
     routes: list[dict]  # route geometry/stats for the frontend to draw
     trace: list[dict]  # every tool call this turn (name + output), for evals
@@ -66,7 +67,9 @@ def supervisor(state: BikerState) -> dict:
 def run_specialist(state: BikerState) -> dict:
     """Run whichever specialist the supervisor selected; record its findings."""
     key = state["next"]
-    findings, routes, trace = SPECIALISTS[key].run(state["message"], state["user_id"], state.get("model"))
+    findings, routes, trace = SPECIALISTS[key].run(
+        state["message"], state["user_id"], state.get("model"), state.get("location")
+    )
     return {"gathered": {key: findings}, "routes": routes, "trace": trace, "hops": state.get("hops", 0) + 1}
 
 
@@ -101,7 +104,12 @@ def build_graph():
     return g.compile()
 
 
-def run_turn(session_id: str, message: str, model: str | None = None) -> dict:
+def run_turn(
+    session_id: str,
+    message: str,
+    model: str | None = None,
+    location: tuple[float, float] | None = None,
+) -> dict:
     """Main entrypoint: run the graph for one turn.
 
     Returns {"reply", "routes", "trace"} -- main.py's /chat only exposes
@@ -113,6 +121,7 @@ def run_turn(session_id: str, message: str, model: str | None = None) -> dict:
         "message": message,
         "user_id": session_id,
         "model": model,
+        "location": location,
         "gathered": {},
         "routes": [],
         "trace": [],

@@ -13,3 +13,16 @@ SPECIALIST_PROMPT = """You are Biker, a London cycling assistant. Be brief — 3
 - Do not save automatically. Only call `save_route` when the user explicitly picks a route.
 - If start or end is missing, ask in one sentence.
 """
+
+# Added to the system prompt on turns where the client shared a position.
+LOCATION_PROMPT = """
+- The rider's message starts with their live position. When they don't name a start,
+  or say "here" or "my location", start from the position in their LATEST message
+  instead of asking -- they move, so never reuse an earlier one. If they name a
+  different start, use theirs. Use it too for weather when they name no place. Call
+  it "your location"; never say the coordinates or guess a street or area name.
+"""
+
+# Sits right next to the request rather than in the system prompt: from there, the
+# model kept planning from coordinates it had used earlier in the chat.
+LOCATION_MESSAGE = "[My position now: {lat}, {lon}]\n{message}"

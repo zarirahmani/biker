@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from dotenv import load_dotenv
 
@@ -79,16 +79,26 @@ def serve_service_worker():
     )
 
 
+@app.get("/privacy")
+def serve_privacy_policy():
+    return FileResponse(REPO_ROOT / "privacy.html")
+
+
 @app.get("/config")
 def get_config():
     return {"mapbox_token": MAPBOX_TOKEN}
 
+
+class Location(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
 
 
 class ChatRequest(BaseModel):
     session_id: str  # ties conversation memory + route history to one user/session
     message: str
     model: str | None = None  # needs ALLOW_MODEL_OVERRIDE; defaults to DEFAULT_MODEL
+    location: Location | None = None  # rider's current position, if they share it
 
 
 @app.post("/chat")
@@ -99,7 +109,12 @@ def chat(req: ChatRequest):
     if req.model and not ALLOW_MODEL_OVERRIDE:
         raise HTTPException(status_code=403, detail="Choosing a model is disabled on this server.")
     try:
-        result = run_turn(session_id=req.session_id, message=req.message, model=req.model)
+        result = run_turn(
+            session_id=req.session_id,
+            message=req.message,
+            model=req.model,
+            location=(req.location.lat, req.location.lon) if req.location else None,
+        )
     except ImportError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
