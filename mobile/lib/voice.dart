@@ -27,7 +27,15 @@ class EndpointDetector {
   static const double _loudestThresholdDb = -18;
 
   double? _noiseDb;
+  Duration? _firstVoice;
   Duration? _lastVoice;
+
+  Duration? get firstVoice => _firstVoice;
+  Duration? get lastVoice => _lastVoice;
+
+  /// Why [add] returned true: silence, no_speech or max_length.
+  String? get reason => _reason;
+  String? _reason;
 
   bool get heardVoice => _lastVoice != null;
 
@@ -45,28 +53,62 @@ class EndpointDetector {
     final noise = _noiseDb;
     _noiseDb = noise == null || db < noise ? db : noise + 0.05;
 
-    if (db > thresholdDb) _lastVoice = elapsed;
+    if (db > thresholdDb) {
+      _firstVoice ??= elapsed;
+      _lastVoice = elapsed;
+    }
 
     final lastVoice = _lastVoice;
-    if (elapsed >= maxLength) return true;
-    if (lastVoice == null) return elapsed >= noSpeechTimeout;
-    return elapsed - lastVoice >= silence;
+    if (elapsed >= maxLength) {
+      _reason = 'max_length';
+    } else if (lastVoice == null) {
+      if (elapsed >= noSpeechTimeout) _reason = 'no_speech';
+    } else if (elapsed - lastVoice >= silence) {
+      _reason = 'silence';
+    }
+    return _reason != null;
   }
+}
+
+/// What one recording captured. Times count from when the mic opened.
+class Recording {
+  const Recording({
+    required this.audio,
+    required this.endpoint,
+    required this.length,
+    this.firstVoice,
+    this.lastVoice,
+  });
+
+  final Uint8List? audio; // AAC in an m4a file; null if there's nothing to send
+  final String
+  endpoint; // silence | manual | no_speech | max_length | cancelled
+  final Duration length;
+  final Duration? firstVoice;
+  final Duration? lastVoice;
 }
 
 /// Records one spoken message at a time.
 class VoiceRecorder {
   final AudioRecorder _recorder = AudioRecorder();
   StreamSubscription<Amplitude>? _levels;
-  Completer<Uint8List?>? _result;
+  Completer<Recording>? _result;
+  EndpointDetector _detector = EndpointDetector();
+  final Stopwatch _clock = Stopwatch();
   bool _stopping = false;
 
   Future<bool> hasPermission() => _recorder.hasPermission();
 
-  /// Records until the rider goes quiet or [stop] is called. Completes with
-  /// the audio (AAC in an m4a file), or null if nothing was said.
-  Future<Uint8List?> record() async {
-    final result = _result = Completer<Uint8List?>();
+  /// How long a pause ends the rider's turn.
+  Duration get silence => _detector.silence;
+
+  /// Records until the rider goes quiet or [stop] is called.
+  Future<Recording> record() async {
+    final result = _result = Completer<Recording>();
+    final detector = _detector = EndpointDetector();
+    _clock
+      ..stop()
+      ..reset();
     _stopping = false;
     final path =
         '${Directory.systemTemp.path}/biker_mic_${DateTime.now().microsecondsSinceEpoch}.m4a';
@@ -83,13 +125,12 @@ class VoiceRecorder {
       await _recorder.cancel();
       return result.future;
     }
-    final detector = EndpointDetector();
-    final clock = Stopwatch()..start();
+    _clock.start();
     _levels = _recorder
         .onAmplitudeChanged(const Duration(milliseconds: 100))
         .listen((level) {
-          if (detector.add(level.current, clock.elapsed)) {
-            _finish(keep: detector.heardVoice);
+          if (detector.add(level.current, _clock.elapsed)) {
+            _finish(detector.reason!, keep: detector.heardVoice);
           }
         });
     return result.future;
@@ -98,15 +139,16 @@ class VoiceRecorder {
   /// Ends the recording now and sends what was said so far. Skips the
   /// heard-voice check: in heavy wind a tap is the rider's reliable way to
   /// say "I'm done".
-  Future<void> stop() => _finish(keep: true);
+  Future<void> stop() => _finish('manual', keep: true);
 
   /// Ends the recording and throws it away.
-  Future<void> cancel() => _finish(keep: false);
+  Future<void> cancel() => _finish('cancelled', keep: false);
 
-  Future<void> _finish({required bool keep}) async {
+  Future<void> _finish(String endpoint, {required bool keep}) async {
     final result = _result;
     if (result == null || result.isCompleted || _stopping) return;
     _stopping = true;
+    _clock.stop();
     await _levels?.cancel();
     _levels = null;
     try {
@@ -117,7 +159,15 @@ class VoiceRecorder {
         if (keep) audio = await file.readAsBytes();
         await file.delete();
       }
-      result.complete(audio);
+      result.complete(
+        Recording(
+          audio: audio,
+          endpoint: endpoint,
+          length: _clock.elapsed,
+          firstVoice: _detector.firstVoice,
+          lastVoice: _detector.lastVoice,
+        ),
+      );
     } catch (err, stack) {
       result.completeError(err, stack);
     }
@@ -135,8 +185,9 @@ class VoicePlayer {
   Completer<void>? _playing;
   bool _configured = false;
 
-  /// Plays an mp3. Completes when it ends or [stop] is called.
-  Future<void> play(Uint8List mp3) async {
+  /// Plays an mp3. Completes when it ends or [stop] is called. [onStart] runs
+  /// once sound is actually playing.
+  Future<void> play(Uint8List mp3, {void Function()? onStart}) async {
     await stop();
     if (!_configured) {
       // Same session type the recorder uses, so switching between listening
@@ -165,7 +216,10 @@ class VoicePlayer {
     });
     try {
       // stop() may have been called while the file was being written.
-      if (!done.isCompleted) await _player.play(DeviceFileSource(file.path));
+      if (!done.isCompleted) {
+        await _player.play(DeviceFileSource(file.path));
+        if (!done.isCompleted) onStart?.call();
+      }
       await done.future;
     } finally {
       await ended.cancel();

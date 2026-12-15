@@ -4,10 +4,15 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import 'api_client.dart';
 import 'voice.dart';
+import 'voice_log.dart';
+
+const String _consentKey = 'ai_data_consent_v1';
 
 // Same fallback used by mapbox_app.html when geolocation is unavailable/denied.
 const List<double> _defaultStart = [51.5074, -0.1278]; // London
@@ -143,6 +148,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   _VoiceState _voice = _VoiceState.idle;
   int _voiceTurn = 0; // bumped to abandon the current spoken turn
   Uint8List? _fillerAudio;
+  final VoiceLogStore _voiceLogs = VoiceLogStore();
+  VoiceTurnLog? _turnLog;
+  List<double>? _lastSentLocation;
 
   @override
   void initState() {
@@ -292,22 +300,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         'Plan a bike route from my departure point [${start[0]}, ${start[1]}] '
         'to ${destination.placeName} [${destination.lat}, ${destination.lon}]. '
         'Route preference: $prefs.';
+    if (!await _ensureConsent()) return;
     await _sendMessage(message, silent: false);
   }
 
   Future<void> _submitTypedMessage() async {
     final text = _chatController.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || _sending || !await _ensureConsent()) return;
     _chatController.clear();
     await _sendMessage(text);
   }
 
   /// Returns Biker's reply, or null if the request failed.
-  Future<String?> _sendMessage(String message, {bool silent = false}) async {
+  Future<String?> _sendMessage(
+    String message, {
+    bool silent = false,
+    Future<List<double>?>? location,
+  }) async {
     if (!silent) _addBubble(message, true);
     setState(() => _sending = true);
     try {
-      final result = await sendChatMessage(_sessionId, message);
+      final position = _lastSentLocation = await (location ?? _liveLocation());
+      final result = await sendChatMessage(
+        _sessionId,
+        message,
+        location: position,
+      );
       if (!mounted) return null;
       _addBubble(result.reply, false);
       if (result.routes.isNotEmpty) await _drawRoutes(result.routes);
@@ -329,11 +347,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       case _VoiceState.thinking:
         break; // button is disabled
       case _VoiceState.speaking:
+        _turnLog?.bargeIn = _turnLog?.now;
         _voiceTurn++; // interrupt Biker and listen again
         await _player.stop();
         await _runVoiceTurn();
       case _VoiceState.idle:
-        await _runVoiceTurn();
+        if (await _ensureConsent()) await _runVoiceTurn();
     }
   }
 
@@ -345,6 +364,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (current()) setState(() => _voice = state);
     }
 
+    VoiceTurnLog? log;
     show(_VoiceState.listening);
     try {
       if (!await _recorder.hasPermission()) {
@@ -358,13 +378,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return;
       }
       if (!current()) return;
-      final audio = await _recorder.record();
+
+      // Looked up while the rider talks, so it adds nothing to the wait.
+      final location = _liveLocation();
+      final recording = await _recorder.record();
+      log = _turnLog = VoiceTurnLog(turn, _sessionId)
+        ..silenceMs = _recorder.silence.inMilliseconds
+        ..endpoint = recording.endpoint
+        ..endpointAt = 0
+        // The log's clock starts at the endpoint, so speech is before zero.
+        ..speechStart = _sinceEnd(recording.firstVoice, recording)
+        ..lastVoice = _sinceEnd(recording.lastVoice, recording);
+      final audio = recording.audio;
       if (!current() || audio == null) return;
 
       show(_VoiceState.thinking);
-      final text = await transcribe(audio);
+      final heard = await transcribe(audio);
+      log
+        ..transcriptAt = log.now
+        ..transcript = heard.text
+        ..sttProvider = heard.provider
+        ..sttServerMs = heard.ms;
       if (!current()) return;
-      if (text.isEmpty) {
+      if (heard.text.isEmpty) {
+        log.error = 'empty transcript';
         _addBubble(
           "Sorry, I didn't catch that. Tap the mic to try again.",
           false,
@@ -373,33 +410,182 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
 
       var replied = false;
-      final filler = _playFiller(() => current() && !replied);
-      final reply = await _sendMessage(text);
+      final filler = _playFiller(() => current() && !replied, log);
+      log.chatStart = log.now;
+      final reply = await _sendMessage(heard.text, location: location);
       replied = true;
+      log
+        ..chatDone = log.now
+        ..reply = reply
+        ..sharedLocation = _lastSentLocation != null;
+      if (reply == null || reply.trim().isEmpty) log.error = 'no reply';
       if (!current() || reply == null || reply.trim().isEmpty) return;
 
       final speech = await synthesize(reply);
+      log
+        ..ttsProvider = speech.provider
+        ..ttsServerMs = speech.ms;
       await filler; // let a filler that already started finish
       if (!current()) return;
       show(_VoiceState.speaking);
-      await _player.play(speech);
+      final thisLog = log;
+      await _player.play(
+        speech.audio,
+        onStart: () => thisLog.audioStart = thisLog.now,
+      );
+      log.audioEnd = log.now;
     } catch (err) {
+      log?.error = '$err';
       if (current()) _addBubble('Voice problem: $err', false);
     } finally {
       show(_VoiceState.idle);
+      if (log != null) {
+        // Measuring must never break the conversation.
+        try {
+          await _voiceLogs.add(log);
+        } catch (_) {}
+      }
     }
   }
 
+  static int? _sinceEnd(Duration? at, Recording recording) =>
+      at == null ? null : (at - recording.length).inMilliseconds;
+
   /// Routes take 15-20s, which is a long silence after speaking. Says
   /// something short if the reply isn't back quickly; never worth an error.
-  Future<void> _playFiller(bool Function() stillWaiting) async {
+  Future<void> _playFiller(
+    bool Function() stillWaiting,
+    VoiceTurnLog log,
+  ) async {
     try {
-      final audio = _fillerAudio ??= await synthesize(
+      final audio = _fillerAudio ??= (await synthesize(
         'Okay, let me check that.',
-      );
+      )).audio;
       await Future<void>.delayed(const Duration(milliseconds: 1500));
-      if (stillWaiting()) await _player.play(audio);
+      if (stillWaiting()) {
+        await _player.play(audio, onStart: () => log.fillerStart = log.now);
+      }
     } catch (_) {}
+  }
+
+  /// Asks once before anything the rider says, or their location, leaves the
+  /// phone for the AI services. Returns whether they agreed.
+  Future<bool> _ensureConsent() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(_consentKey) ?? false) return true;
+    if (!mounted) return false;
+    final agreed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('Before you ride'),
+        content: const SingleChildScrollView(
+          child: Text(
+            'To answer you, Biker sends your messages, and your location if '
+            'you allow it, to AI models through OpenRouter. If you use the '
+            'microphone, Deepgram turns your voice into text and reads '
+            'replies aloud. Map, route and weather services also receive the '
+            'places you ask about.\n\n'
+            'Biker can be wrong. Check road signs and closures, and set your '
+            'route before you start riding.\n\n'
+            'Privacy policy: bike.biker-app.uk/privacy',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Agree'),
+          ),
+        ],
+      ),
+    );
+    if (agreed != true) return false;
+    await prefs.setBool(_consentKey, true);
+    return true;
+  }
+
+  /// The rider's position right now as [lat, lon], or null if they haven't
+  /// allowed it. Never the central-London fallback the map uses: Biker would
+  /// plan a route from a place they aren't.
+  Future<List<double>?> _liveLocation() async {
+    try {
+      final permission = await geo.Geolocator.checkPermission();
+      if (permission != geo.LocationPermission.whileInUse &&
+          permission != geo.LocationPermission.always) {
+        return null;
+      }
+      geo.Position? position;
+      try {
+        position = await geo.Geolocator.getCurrentPosition(
+          locationSettings: const geo.LocationSettings(
+            timeLimit: Duration(seconds: 3),
+          ),
+        );
+      } catch (_) {
+        final last = await geo.Geolocator.getLastKnownPosition();
+        final fresh =
+            last != null &&
+            DateTime.now().difference(last.timestamp) <
+                const Duration(minutes: 2);
+        if (fresh) position = last;
+      }
+      if (position == null) return null;
+      // 4 decimals is about 10m: enough to find the street, no more precise
+      // than needed.
+      double round(double v) => double.parse(v.toStringAsFixed(4));
+      return [round(position.latitude), round(position.longitude)];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _showVoiceLogs() async {
+    final count = await _voiceLogs.count();
+    if (!mounted) return;
+    final box = context.findRenderObject() as RenderBox?;
+    final action = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Voice test log'),
+        content: Text(
+          '$count voice ${count == 1 ? 'turn' : 'turns'} recorded on this '
+          'phone: timings, what you said and what Biker replied. Nothing is '
+          'sent unless you share it.',
+        ),
+        actions: [
+          if (count > 0)
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'delete'),
+              child: const Text('Delete'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+          if (count > 0)
+            FilledButton(
+              onPressed: () => Navigator.pop(context, 'share'),
+              child: const Text('Share'),
+            ),
+        ],
+      ),
+    );
+    if (action == 'delete') await _voiceLogs.clear();
+    if (action == 'share') {
+      final log = await _voiceLogs.file();
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(log.path, mimeType: 'application/x-ndjson')],
+          sharePositionOrigin: box == null
+              ? null
+              : box.localToGlobal(Offset.zero) & box.size,
+        ),
+      );
+    }
   }
 
   Widget _buildMicButton() {
@@ -421,7 +607,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _voice == _VoiceState.thinking ||
         (_sending && _voice == _VoiceState.idle);
     return IconButton.filled(
-      tooltip: label,
+      // No tooltip: it would compete with the long press, which opens the
+      // voice test log.
+      onLongPress: _showVoiceLogs,
       onPressed: busy ? null : _onMicPressed,
       style: color == null
           ? null
@@ -429,7 +617,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               backgroundColor: color,
               foregroundColor: Colors.white,
             ),
-      icon: Icon(icon),
+      icon: Icon(icon, semanticLabel: label),
     );
   }
 

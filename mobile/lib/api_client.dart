@@ -53,11 +53,21 @@ Future<String> fetchMapboxToken() async {
   return data['mapbox_token'] as String;
 }
 
-Future<ChatResult> sendChatMessage(String sessionId, String message) async {
+/// [location] is the rider's live [lat, lon], used when they name no start.
+Future<ChatResult> sendChatMessage(
+  String sessionId,
+  String message, {
+  List<double>? location,
+}) async {
   final res = await http.post(
     Uri.parse('$apiBase/chat'),
     headers: {'Content-Type': 'application/json'},
-    body: jsonEncode({'session_id': sessionId, 'message': message}),
+    body: jsonEncode({
+      'session_id': sessionId,
+      'message': message,
+      if (location != null)
+        'location': {'lat': location[0], 'lon': location[1]},
+    }),
   );
   if (res.statusCode != 200) {
     throw Exception('Backend error ${res.statusCode}: ${res.body}');
@@ -83,9 +93,11 @@ Future<ChatResult> sendChatMessage(String sessionId, String message) async {
   );
 }
 
-/// Speech to text. [audio] is AAC in an m4a file; returns '' if no words were
+/// Speech to text. [audio] is AAC in an m4a file; text is '' if no words were
 /// recognised.
-Future<String> transcribe(Uint8List audio) async {
+Future<({String text, String? provider, int? ms})> transcribe(
+  Uint8List audio,
+) async {
   final res = await http
       .post(
         Uri.parse('$apiBase/stt'),
@@ -96,11 +108,18 @@ Future<String> transcribe(Uint8List audio) async {
   if (res.statusCode != 200) {
     throw Exception('Speech recognition error ${res.statusCode}: ${res.body}');
   }
-  return (jsonDecode(res.body) as Map<String, dynamic>)['text'] as String;
+  final data = jsonDecode(res.body) as Map<String, dynamic>;
+  return (
+    text: data['text'] as String,
+    provider: data['provider'] as String?,
+    ms: (data['ms'] as num?)?.round(),
+  );
 }
 
-/// Text to speech. Returns mp3 audio.
-Future<Uint8List> synthesize(String text) async {
+/// Text to speech. [audio] is mp3.
+Future<({Uint8List audio, String? provider, int? ms})> synthesize(
+  String text,
+) async {
   final res = await http
       .post(
         Uri.parse('$apiBase/tts'),
@@ -111,7 +130,11 @@ Future<Uint8List> synthesize(String text) async {
   if (res.statusCode != 200) {
     throw Exception('Speech error ${res.statusCode}: ${res.body}');
   }
-  return res.bodyBytes;
+  return (
+    audio: res.bodyBytes,
+    provider: res.headers['x-provider'],
+    ms: int.tryParse(res.headers['x-ms'] ?? ''),
+  );
 }
 
 /// Forward geocode via Mapbox's Geocoding API directly -- mirrors what
